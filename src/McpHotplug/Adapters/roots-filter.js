@@ -14,6 +14,7 @@ const { McpServerStateCache, safeError } = require('./mcp-state-cache');
 const { McpPollManager } = require('./mcp-poll-manager');
 const toolPolicy = require('./mcp-tool-policy');
 const hotplugControlMcp = require('./hotplug-control-mcp');
+const protocol = require('./hotplug-protocol');
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const MANAGER_API_KEY = String(process.env.MCPHOTPLUG_MANAGER_API_KEY || '');
@@ -120,6 +121,7 @@ let upstreams = [];
 const upstreamSessions = new Map();
 const upstreamInitialized = new Set();
 const upstreamModernUnsupported = new Set();
+const upstreamLegacyVersions = new Map();
 const upstreamInitializationPromises = new Map();
 let nextLegacySseRpcId = 1000000000;
 let nextUpstreamRpcId = 2000000000;
@@ -471,11 +473,11 @@ function createUpstreamHeaders(upstream, defaults = {}) {
     : {};
   const reservedHeaders = new Set([
     'host', 'content-length', 'content-type', 'accept',
-    'connection', 'transfer-encoding', 'mcp-session-id'
+    'connection', 'transfer-encoding', 'mcp-session-id', 'mcp-protocol-version', 'mcp-method', 'mcp-name'
   ]);
   for (const [name, value] of Object.entries(customHeaders)) {
     const normalizedName = String(name || '').trim();
-    if (!normalizedName || reservedHeaders.has(normalizedName.toLowerCase()) ||
+    if (!normalizedName || reservedHeaders.has(normalizedName.toLowerCase()) || normalizedName.toLowerCase().startsWith('mcp-param-') ||
         /[\r\n:]/.test(normalizedName) || /[\r\n]/.test(String(value ?? ''))) continue;
     headers[normalizedName] = String(value ?? '');
   }
@@ -530,9 +532,9 @@ function sendStreamableHttpRpcSingle(upstream, rpcPayload, stallTimeoutMs = 1500
       headers['MCP-Protocol-Version'] = MODERN_PROTOCOL_VERSION;
       headers['Mcp-Method'] = outboundPayload.method;
       const methodParams = outboundPayload.params || {};
-      const headerNameValue = methodParams.name || methodParams.uri;
-      if (headerNameValue !== undefined && headerNameValue !== null &&
-          ['tools/call', 'resources/read', 'prompts/get'].includes(outboundPayload.method))
+      const nameParameter = protocol.namedParameter(outboundPayload.method, methodParams);
+      const headerNameValue = nameParameter && methodParams[nameParameter];
+      if (nameParameter && headerNameValue !== undefined && headerNameValue !== null)
         headers['Mcp-Name'] = encodeMcpHeaderValue(headerNameValue);
 
       if (extraHeaders && typeof extraHeaders === 'object') {
@@ -595,9 +597,7 @@ function sendStreamableHttpRpcSingle(upstream, rpcPayload, stallTimeoutMs = 1500
       }
       markActivity();
       const newSession = res.headers['mcp-session-id'];
-      if (!modern && newSession && isUpstreamSessionEpochCurrent(upstream.id, expectedSessionEpoch) &&
-          !(typeof shouldAbort === 'function' && shouldAbort()))
-        upstreamSessions.set(String(upstream.id), String(newSession));
+      // A raced response may not own the winning session. Commit only after success.
 
       const isSse = String(res.headers['content-type'] || '').toLowerCase().includes('text/event-stream');
       let chunks = '';
@@ -607,6 +607,9 @@ function sendStreamableHttpRpcSingle(upstream, rpcPayload, stallTimeoutMs = 1500
         clearWatchdog();
         const status = res.statusCode || 0;
         const isOk = status >= 200 && status < 300 && (!!parsed || outboundPayload.id === undefined);
+        if (!modern && newSession && isOk && !(parsed && parsed.error) &&
+            typeof shouldAbort !== 'function' && isUpstreamSessionEpochCurrent(upstream.id, expectedSessionEpoch))
+          upstreamSessions.set(String(upstream.id), String(newSession));
         if (!isOk && res.socket) {
           try { res.socket.destroy(); } catch (_) {}
         }
@@ -615,7 +618,8 @@ function sendStreamableHttpRpcSingle(upstream, rpcPayload, stallTimeoutMs = 1500
           status,
           data: parsed,
           error: status >= 200 && status < 300 ? null : (chunks || ('Upstream HTTP ' + status + '.')),
-          sessionEpoch: expectedSessionEpoch
+          sessionEpoch: expectedSessionEpoch,
+          ...(!modern && newSession ? { sessionId: String(newSession) } : {})
         });
       };
 
@@ -710,12 +714,22 @@ async function sendStreamableHttpRpc(upstream, rpcPayload, stallTimeoutMs = 1500
   }
 
   const pinned = pinnedRouteByServer.get(key);
+  // Never race or replay an actual tool invocation. A socket failure does not
+  // prove that a side-effecting operation failed to execute on the upstream.
+  if (!protocol.canRace(rpcPayload.method)) {
+    if (!pinned) return { ok: false, status: 0, noDispatch: true,
+      error: 'No verified upstream route. Wait for the next independent verification; no request was dispatched.' };
+    const res = await sendStreamableHttpRpcSingle(upstream, rpcPayload, stallTimeoutMs, modern, extraHeaders, legacyProtocolVersion, pinned);
+    if (!res.ok && !res.data && pinnedRouteByServer.get(key) === pinned)
+      pinnedRouteByServer.delete(key);
+    return res;
+  }
   if (pinned) {
     const res = await sendStreamableHttpRpcSingle(upstream, rpcPayload, stallTimeoutMs, modern, extraHeaders, legacyProtocolVersion, pinned);
     if (res.ok && !(res.data && res.data.error)) {
       return res;
     }
-    pinnedRouteByServer.delete(key);
+    if (pinnedRouteByServer.get(key) === pinned) pinnedRouteByServer.delete(key);
   }
 
   const routeModes = ['direct', 'proxy'];
@@ -737,7 +751,10 @@ async function sendStreamableHttpRpc(upstream, rpcPayload, stallTimeoutMs = 1500
     ).then(res => {
       if (!routeSettled && res.ok && !(res.data && res.data.error)) {
         routeSettled = true;
-        pinnedRouteByServer.set(key, mode);
+        if (isUpstreamSessionEpochCurrent(key, res.sessionEpoch)) {
+          pinnedRouteByServer.set(key, mode);
+          if (!modern && res.sessionId) upstreamSessions.set(key, res.sessionId);
+        }
         for (const item of activeReqs) {
           if (item.mode !== mode) {
             try { item.req.destroy(); } catch (_) {}
@@ -1160,7 +1177,7 @@ function sendUpstreamRpc(upstream, rpcPayload, timeoutMs = 12000, extraHeaders =
   if (mode === 'streamable-http-modern')
     return sendStreamableHttpRpc(upstream, rpcPayload, timeoutMs, true, extraHeaders);
   if (mode === 'streamable-http')
-    return sendStreamableHttpRpc(upstream, rpcPayload, timeoutMs, false, null, PROTOCOL_VERSION);
+    return sendStreamableHttpRpc(upstream, rpcPayload, timeoutMs, false, null, upstreamLegacyVersions.get(key) || PROTOCOL_VERSION);
 
   return sendStreamableHttpRpc(upstream, rpcPayload, timeoutMs).then((result) => {
     if (!isUpstreamSessionEpochCurrent(key, expectedSessionEpoch))
@@ -1269,17 +1286,19 @@ function invalidateUpstreamSession(
 
   const sessionId = upstreamSessions.get(key);
   const mode = upstreamTransportModes.get(key);
+  const legacyVersion = upstreamLegacyVersions.get(key);
   upstreamSessionEpochs.set(key, getUpstreamSessionEpoch(key) + 1);
 
   upstreamInitialized.delete(key);
   upstreamSessions.delete(key);
   upstreamTransportModes.delete(key);
+  upstreamLegacyVersions.delete(key);
 
   if (legacySseConnections.has(key))
     closeLegacySseConnection(key, reason);
 
   if (sessionId && mode === 'streamable-http' && upstream.transport !== 'stdio')
-    void deleteStreamableHttpSession(upstream, sessionId);
+    void deleteStreamableHttpSession(upstream, sessionId, legacyVersion);
   return true;
 }
 
@@ -1295,6 +1314,25 @@ async function ensureUpstreamInitialized(upstream, isCurrent = () => true) {
     return existing.promise;
 
   const initialization = (async () => {
+    let triedModern = false;
+    // The bundled stdio-to-HTTP bridge stays on its proven handshake path.
+    // Native HTTP upstreams negotiate modern support without a legacy session.
+    if (upstream.transport !== 'stdio' && !upstreamModernUnsupported.has(key)) {
+      triedModern = true;
+      const probe = await sendStreamableHttpRpc(upstream, {
+        jsonrpc: '2.0', id: ++nextUpstreamRpcId, method: 'server/discover', params: {}
+      }, upstream.scope === 'local' ? 3500 : 10000, true);
+      if (!isCurrent() || !isUpstreamSessionEpochCurrent(key, expectedSessionEpoch))
+        return { ok: false, error: 'MCP discovery was superseded by a configuration change.' };
+      const negotiated = protocol.classifyDiscovery(probe);
+      if (negotiated.mode === 'modern') {
+        upstreamTransportModes.set(key, 'streamable-http-modern');
+        upstreamInitialized.add(key);
+        return { ok: true };
+      }
+      if (negotiated.mode === 'error')
+        return { ok: false, status: Number(probe && probe.status) || 0, error: negotiated.message };
+    }
     const initReq = {
       jsonrpc: '2.0',
       id: 1,
@@ -1311,6 +1349,7 @@ async function ensureUpstreamInitialized(upstream, isCurrent = () => true) {
     if (!isUpstreamSessionEpochCurrent(key, expectedSessionEpoch))
       return { ok: false, error: 'MCP initialization was superseded by a session recovery.' };
     if (!res.ok || !res.data || res.data.error || !res.data.result) {
+      upstreamModernUnsupported.delete(key);
       return {
         ok: false,
         status: Number(res.status) || 0,
@@ -1318,6 +1357,15 @@ async function ensureUpstreamInitialized(upstream, isCurrent = () => true) {
           formatUpstreamRpcFailure('initialize (MCP ' + PROTOCOL_VERSION + ')', res, upstream)
       };
     }
+
+    const negotiatedVersion = res.data.result.protocolVersion ||
+      (upstreamTransportModes.get(key) === 'legacy-sse' ? '2024-11-05' : PROTOCOL_VERSION);
+    if (!protocol.LEGACY_VERSIONS.has(negotiatedVersion)) {
+      upstreamModernUnsupported.delete(key);
+      return { ok: false, error: 'Unsupported legacy MCP protocol version: ' + negotiatedVersion };
+    }
+    upstreamLegacyVersions.set(key, negotiatedVersion);
+    if (triedModern) upstreamModernUnsupported.add(key);
 
     try {
       await sendUpstreamRpc(
@@ -1386,7 +1434,8 @@ async function callUpstreamWithAutoInit(
   const isToolCallTimeout = isToolCall &&
     !res.ok && /stalled|timed out/i.test(String(res.error || ''));
   const sessionRejected = isSessionRejectedResponse(res);
-  const shouldRetry = sessionRejected || (!isToolCall && (!res.ok || (res.data && res.data.error)));
+  const shouldRetry = protocol.canRetry(rpcPayload.method) &&
+    (sessionRejected || !res.ok || (res.data && res.data.error));
 
   if (shouldRetry && !isToolCallTimeout) {
     invalidateUpstreamSession(
@@ -1417,7 +1466,7 @@ async function callUpstreamWithAutoInit(
   return res;
 }
 
-function deleteStreamableHttpSession(upstream, sessionId) {
+function deleteStreamableHttpSession(upstream, sessionId, legacyVersion = PROTOCOL_VERSION) {
   return new Promise(resolve => {
     let targetUrl;
     try { targetUrl = new URL(upstream.url); }
@@ -1428,7 +1477,7 @@ function deleteStreamableHttpSession(upstream, sessionId) {
     catch (_) { resolve(); return; }
 
     const headers = createUpstreamHeaders(upstream, {
-      'MCP-Protocol-Version': PROTOCOL_VERSION,
+      'MCP-Protocol-Version': legacyVersion || PROTOCOL_VERSION,
       'Mcp-Session-Id': String(sessionId)
     });
     const request = transport.request({
@@ -1561,7 +1610,12 @@ async function verifyUpstreamForWorker(upstream) {
         measuredRpcMs = response.retriedLatencyMs;
       }
 
-      tools.push(...result.tools);
+      if (upstreamTransportModes.get(String(upstream.id)) === 'streamable-http-modern') {
+        for (const tool of result.tools) {
+          if (validateToolHeaderBindings(tool && tool.inputSchema || {}).valid) tools.push(tool);
+          else process.stderr.write('[MCPHOTPLUG-INVALID-TOOL-HEADER] server=' + safeError(upstream.id) + ' tool=' + safeError(tool && tool.name) + '\n');
+        }
+      } else tools.push(...result.tools);
       serverInfo = result.serverInfo ||
         (result._meta && result._meta['io.modelcontextprotocol/serverInfo']) ||
         serverInfo;
@@ -1794,6 +1848,16 @@ async function invokeWorkerTool(upstream, toolName, args, extraHeaders) {
     }
   }
 
+  const modern = upstreamTransportModes.get(key) === 'streamable-http-modern';
+  if (modern) {
+    const current = stateCache.getInternalServer(key);
+    const descriptor = current && Array.isArray(current.tools) && current.tools.find(t => t.name === toolName);
+    if (descriptor) {
+      const validated = validateToolHeaderBindings(descriptor.inputSchema || {});
+      if (!validated.valid) throw new Error('Invalid MCP parameter header schema; tool was not called.');
+      extraHeaders = buildMcpParameterHeaders(validated.bindings, args);
+    }
+  }
   const response = await callUpstreamWithAutoInit(
     upstream,
     {
@@ -1826,7 +1890,7 @@ async function invokeWorkerTool(upstream, toolName, args, extraHeaders) {
     throw new Error(formatUpstreamRpcFailure('tools/call ' + toolName, response, upstream));
   }
   clearUpstreamFailure(upstream.id);
-  return response.data.result;
+  return protocol.normalizeToolResult(response.data.result, modern);
 }
 
 async function handleToolCall(rpcMsg) {
@@ -1950,10 +2014,13 @@ function promoteUpstreamConnectionState(previous, current) {
   ) + 1;
 
   if (upstreamInitialized.delete(oldId)) upstreamInitialized.add(newId);
+  if (upstreamModernUnsupported.delete(oldId)) upstreamModernUnsupported.add(newId);
 
   for (const source of [
     upstreamSessions,
     upstreamTransportModes,
+    upstreamLegacyVersions,
+    pinnedRouteByServer,
     lastUpstreamFailureByServer,
     legacySseConnections,
     stdioKnownToolsByServer
@@ -1994,15 +2061,19 @@ function resetUpstreamConnectionState(previous, reason, removeFromToolsCache = f
   const key = String(previous.id);
   const oldSession = upstreamSessions.get(key);
   const oldMode = upstreamTransportModes.get(key);
+  const oldLegacyVersion = upstreamLegacyVersions.get(key);
   abortUpstreamRequests(key, reason || 'Upstream configuration changed.');
 
   if (oldSession && oldMode === 'streamable-http')
-    void deleteStreamableHttpSession(previous, oldSession);
+    void deleteStreamableHttpSession(previous, oldSession, oldLegacyVersion);
 
   upstreamInitialized.delete(key);
   upstreamInitializationPromises.delete(key);
   upstreamSessions.delete(key);
   upstreamTransportModes.delete(key);
+  upstreamLegacyVersions.delete(key);
+  upstreamModernUnsupported.delete(key);
+  pinnedRouteByServer.delete(key);
   clearUpstreamFailure(key);
   stdioLastRevalidatedAt.delete(key);
   // preserve stdioKnownToolsByServer across session resets
@@ -2211,7 +2282,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && reqUrl.pathname === '/__manager/catalog') {
-      await waitForLoadingServers(20000);
+      if (reqUrl.searchParams.get('cache_only') !== '1') await waitForLoadingServers(20000);
       rebuildToolRouteMap();
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(stateCache.buildCatalog()));

@@ -14,8 +14,8 @@ class HotplugRouterClient {
     }
   }
 
-  async getCachedCatalog() {
-    return this.getJson('/__manager/catalog', 25000);
+  async getCachedCatalog(cacheOnly = false) {
+    return this.getJson('/__manager/catalog' + (cacheOnly ? '?cache_only=1' : ''), 25000);
   }
 
   async getServerCache(serverId) {

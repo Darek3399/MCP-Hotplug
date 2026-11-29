@@ -1,10 +1,10 @@
 # MCP Hotplug
 
-> Native Windows desktop MCP gateway and manager (`MIT` license) that combines local STDIO and remote HTTP MCP servers behind one local endpoint (`http://127.0.0.1:8004/mcp`), cuts initial context token burn to 2 meta-tools (`all_tools`, `call_tool`), survives Unreal Engine / Blender / Unity restarts, cleans up child processes with Win32 Job Objects, and optionally exposes local servers to web AI via a static Tailscale Funnel URL.
+> Native Windows desktop MCP gateway and manager (`MIT` license) that combines local STDIO and remote HTTP MCP servers behind one local endpoint (`http://127.0.0.1:8004/mcp`), cuts initial context token burn to 3 meta-tools (`all_tools`, `call_tool`, `call_tools`), survives Unreal Engine / Blender / Unity restarts, cleans up child processes with Win32 Job Objects, and optionally exposes local servers to web AI via a static Tailscale Funnel URL.
 
 ## Core Problems Solved
 
-- **Token burn and IDE tool caps:** Clients only receive 2 static meta-tools (`all_tools` and `call_tool`) at startup instead of dumping dozens of tool schemas into context, bypassing the 40/80 tool limit in Cursor and Windsurf.
+- **Token burn and IDE tool caps:** Clients only receive 3 static meta-tools (`all_tools`, `call_tool`, and `call_tools`) at startup instead of dumping dozens of tool schemas into context, bypassing the 40/80 tool limit in Cursor and Windsurf.
 - **Live switching without client restarts:** Toggle MCP servers, task presets, and allowed filesystem folders (`roots-filter`) mid-conversation without editing JSON configs or restarting Claude Desktop, Cursor, Windsurf, or browser tabs.
 - **Engine & 3D editor resilience:** Built-in `Unreal MCP` (`:8000/mcp`) support and `WAITING` / `Offline (cache retained)` states keep the AI session alive when Unreal Engine 5.8, Blender, Unity, or IDEs close or crash, reconnecting automatically on reopen. Failing servers are isolated in `QUARANTINE`.
 - **Static HTTPS URL for browser AI:** Optional isolated `Tailscale Funnel` (`accept-dns=false`, preserving Windows system DNS) exposes local STDIO/HTTP servers to ChatGPT, Gemini, Grok, and `claude.ai` under one persistent HTTPS link.
@@ -17,6 +17,8 @@
 - **OS:** Windows 10 / Windows 11 x64
 - **Local Endpoint:** `http://127.0.0.1:8004/mcp` (Streamable HTTP) and `hotplug-mcp-stdio.js` (STDIO)
 - **Roadmap:** Per-tool toggling inside individual servers (e.g., disabling write/delete tools in Filesystem or trimming large engine toolsets) and DPAPI encryption for stored env secrets.
+
+- **Compact catalog:** `all_tools` takes no arguments; fully disabled categories omit descendants, mixed categories list disabled leaf names, enabled executable tools retain schemas. Explicit inventory via Hotplug Control. `call_tools` batches up to 50 calls.
 
 ## Links
 

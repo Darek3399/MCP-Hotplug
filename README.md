@@ -141,10 +141,13 @@ The built-in Unreal Build MCP manages editor shutdown, C++ compilation and relau
 
 ## Tools
 
-In stable release 1.1.0, Hotplug exposes two meta-tools — `all_tools` and `call_tool` — for discovering and calling tools from connected servers. This avoids sending every server's tool description to the client at once; the actual effect depends on the client and model.
+Hotplug exposes three meta-tools — `all_tools`, `call_tool`, and `call_tools` — for discovering and calling tools from connected servers. This avoids sending every server's tool description to the client at once; the actual effect depends on the client and model.
 
 - **`all_tools`** — returns the latest cached tool catalog snapshot from enabled MCP servers, including `tool_id`, `inputSchema`, per-server status, `catalog_revision`, and a compact name-only `disabled_tools` list.
 - **`call_tool`** — validates arguments against the cached `inputSchema` and routes the call to the target server using `tool_id`, `catalog_revision`, and `arguments`.
+- **`call_tools`** — executes up to 50 calls in a batch, sequentially by default, or in parallel for independent operations.
+
+Call `all_tools` with no arguments. Entirely disabled categories are represented by their names only; disabled leaves in mixed categories are listed by name. Enabled executable tools retain complete schemas. Use Hotplug Control `list_tools` to explicitly inspect a hidden category when needed. Nested tools retain their native inspector/dispatcher.
 
 ## Security and limitations
 
@@ -169,7 +172,7 @@ See [SECURITY.md](SECURITY.md) for details.
 - **MCP transports:** STDIO and HTTP.
 - **Local endpoint:** `http://127.0.0.1:8004/mcp`.
 - **Built-in servers:** Filesystem MCP, Binary MCP, Unreal MCP, Unreal Build MCP, Hotplug Control MCP.
-- **Meta-tools:** `all_tools` and `call_tool`.
+- **Meta-tools:** `all_tools`, `call_tool`, and `call_tools`.
 - **Optional remote access:** Tailscale Funnel.
 - **Child-process management:** Windows Job Objects.
 

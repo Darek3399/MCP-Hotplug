@@ -65,8 +65,9 @@ internal sealed class UnrealBuildMcpServer : IDisposable
 
             _listener = listener;
             _cts = new CancellationTokenSource();
+            var token = _cts.Token;
             _tracker.Start();
-            _acceptLoopTask = Task.Run(() => AcceptLoopAsync(listener, _cts.Token), CancellationToken.None);
+            _acceptLoopTask = Task.Run(() => AcceptLoopAsync(listener, token), CancellationToken.None);
         }
     }
 
@@ -146,6 +147,7 @@ internal sealed class UnrealBuildMcpServer : IDisposable
     private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
     {
         using (client)
+        using (ct.Register(() => { try { client.Close(); } catch { } }))
         {
             try
             {
@@ -515,8 +517,10 @@ internal sealed class UnrealBuildMcpServer : IDisposable
         {
             return new Dictionary<string, object?>
             {
-                ["status"] = "idle",
-                ["message"] = "No build jobs have been started in this session."
+                ["status"] = string.IsNullOrWhiteSpace(jobId) ? "idle" : "not_found",
+                ["message"] = string.IsNullOrWhiteSpace(jobId)
+                    ? "No build jobs have been started in this session."
+                    : "No build job matches the supplied job_id. No other job was selected or cancelled."
             };
         }
 

@@ -16,7 +16,7 @@ $workspaceRoot = Join-Path $repoRoot 'Work'
 $buildRoot = Join-Path $workspaceRoot 'Build'
 $diagnosticsDirectory = Join-Path $workspaceRoot 'Diagnostics\Installer'
 $dependenciesDirectory = Join-Path $repoRoot 'Dependencies'
-$publishDirectory = Join-Path $buildRoot 'publish\win-x64'
+$publishDirectory = Join-Path $buildRoot 'installer-payload\win-x64'
 $installerDirectory = Join-Path $buildRoot 'installer'
 $installerScript = Join-Path $repoRoot 'installer\MCPHotplug.iss'
 $versionPropsFile = Join-Path $repoRoot 'Directory.Build.props'
@@ -81,7 +81,7 @@ if (-not $dotnet) {
     throw 'Команда dotnet не найдена. Установите .NET SDK.'
 }
 
-& $publishScript -Configuration $Configuration -LaunchAfterPublish $false -TestBuild $TestBuild
+& $publishScript -Configuration $Configuration -LaunchAfterPublish $false -TestBuild $TestBuild -InstallerPayload
 
 $updaterExecutable = Join-Path $publishDirectory 'MCPHotplug.Updater.exe'
 if (-not (Test-Path -LiteralPath $updaterExecutable -PathType Leaf)) {
@@ -163,6 +163,7 @@ if (Test-Path -LiteralPath $installerOutput -PathType Leaf) {
 
 $compilerArguments = @(
     '/DFilesystemMcpPayload=1'
+    '/DInstallerPayload=1'
     ('/DAppVersion=' + $installerVersion)
 )
 if ($TestBuild) {

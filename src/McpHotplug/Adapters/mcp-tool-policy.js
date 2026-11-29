@@ -7,10 +7,10 @@ const HOTPLUG_CONTROL_MANAGE_TOOL = 'manage_tools';
 const HOTPLUG_CONTROL_LIST_TOOL = 'list_tools';
 
 const DISABLED_TOOLS_NOTE_USER_ONLY =
-  'Tools or categories listed under disabled_tools (name-only, without description or inputSchema) are currently disabled by the user in MCP Hotplug to save tokens. Do not call them directly; if you need one, ask the user to enable it.';
+  'Names in disabled_categories are entirely disabled branches; their descendants are omitted. disabled_tools contains disabled tool names only within active or mixed branches. Disabled servers have no tool lists. Do not call them directly; if you need one, ask the user to enable it.';
 
 const DISABLED_TOOLS_NOTE_SELF_MANAGE =
-  'disabled_tools lists hidden capabilities (name-only) disabled in MCP Hotplug to save tokens. Do not call them directly. ' +
+  'disabled_categories lists entirely disabled branches (descendants omitted); disabled_tools lists disabled leaf names in active/mixed branches. enabled_categories includes mixed branches. Disabled servers have no tool lists. Do not call disabled capabilities directly. ' +
   'To trim unused servers/categories/tools for a task or enable a missing disabled tool, batch all changes in ONE call via ' +
   'hotplug_control::manage_tools (call hotplug_control::list_tools first only if you need exact full names). ' +
   'Avoid frequent piecemeal toggling to save per-turn tool-call limits.';
@@ -21,7 +21,7 @@ const GATEWAY_ALL_TOOLS_DESCRIPTION =
   'Returns the latest per-server tool catalog snapshot published by the independent MCP Poll Manager. ' +
   'This operation reads the cache only: it does not probe, initialize, or wait for any upstream server. ' +
   'The catalog includes stable tool_id values, complete inputSchema JSON Schemas, source server information, ' +
-  'per-server status, staleness, catalog_revision, compact name-only disabled_tools lists, and disabled_tools_note explaining how to handle disabled capabilities.';
+  'per-server status, staleness, catalog_revision, enabled/disabled category names, compact disabled leaf names in mixed branches, and guidance for explicit inspection.';
 
 function getDisabledToolsNote(canSelfManage = false) {
   return canSelfManage ? DISABLED_TOOLS_NOTE_SELF_MANAGE : DISABLED_TOOLS_NOTE_USER_ONLY;
@@ -439,6 +439,12 @@ function resolveEffectiveMeta(discoveredNested, metaPattern) {
   return null;
 }
 
+// Search metadata is available to in-process discovery only; existing serialized UI trees are unchanged.
+function attachSearchSchema(node, schema) {
+  Object.defineProperty(node, 'searchSchema', { value: schema, enumerable: false });
+  return node;
+}
+
 function buildLeafOrSchemaNode(tool, parentSegments, disabledSet, leafMetaType) {
   const name = String(tool.name || '');
   const segments = [...parentSegments, name];
@@ -448,7 +454,7 @@ function buildLeafOrSchemaNode(tool, parentSegments, disabledSet, leafMetaType) 
   if (subActions && subActions.actions.length >= 2) {
     const children = subActions.actions.map(actionName => {
       const actionPath = joinPath([...segments, actionName]);
-      return {
+      return attachSearchSchema({
         path: actionPath,
         name: actionName,
         displayName: actionName,
@@ -458,7 +464,7 @@ function buildLeafOrSchemaNode(tool, parentSegments, disabledSet, leafMetaType) 
         enabled: !isPathDisabled(actionPath, disabledSet),
         indeterminate: false,
         children: []
-      };
+      }, null); // Raw action unions may contain disabled branches; index only action names.
     });
     return finalizeCategoryNode({
       path: nodePath,
@@ -472,7 +478,7 @@ function buildLeafOrSchemaNode(tool, parentSegments, disabledSet, leafMetaType) 
     }, disabledSet);
   }
 
-  return {
+  return attachSearchSchema({
     path: nodePath,
     name,
     displayName: name,
@@ -482,7 +488,7 @@ function buildLeafOrSchemaNode(tool, parentSegments, disabledSet, leafMetaType) 
     enabled: !isPathDisabled(nodePath, disabledSet),
     indeterminate: false,
     children: []
-  };
+  }, tool.inputSchema);
 }
 
 function finalizeCategoryNode(node, disabledSet) {
@@ -793,6 +799,29 @@ function buildCompactDisabledHierarchy(tree) {
   return output;
 }
 
+// External catalog projection only. Internal policy trees and disabled paths
+// remain complete. Fully disabled real categories are not expanded.
+function buildCatalogCategoryProjection(tree) {
+  const enabledCategories=[], disabledCategories=[];
+  function visit(node, ancestors) {
+    if (node.kind==='tool') return node.enabled ? [] : [node.name];
+    const children=Array.isArray(node.children)?node.children:[];
+    if (node.metaType==='toolset_root'||node.metaType==='hotplug_root')
+      return children.flatMap(child=>visit(child,ancestors));
+    const path=[...ancestors,node.name];
+    const name=path.join('/');
+    if (!node.enabled&&!node.indeterminate) {
+      disabledCategories.push(name);
+      return [];
+    }
+    enabledCategories.push(name);
+    const items=children.flatMap(child=>visit(child,path));
+    return items.length?[{[node.name]:items}]:[];
+  }
+  const disabledTools=((tree&&tree.nodes)||[]).flatMap(node=>visit(node,[]));
+  return {enabledCategories,disabledCategories,disabledTools};
+}
+
 function pruneSchemaForDisabledActions(tool, toolPath, disabledSet) {
   const subActions = extractSchemaSubActions(tool);
   if (!subActions) return tool;
@@ -1029,6 +1058,40 @@ function checkToolCallAllowed(toolName, args, tools, discoveredNested, disabledL
   }
 
   if (tree.hasDiscoveredMeta && effectiveMeta && discoveredNested.pattern === 'hotplug') {
+    // The old full catalog has response filtering; new views and batch catalogs
+    // have different result shapes. Until they can be filtered safely, require
+    // the existing policy-aware discovery route for restricted nested Hotplugs.
+    if (disabledSet.size && toolName === effectiveMeta.lister &&
+        typeof safeArgs.view === 'string' && safeArgs.view !== 'full') {
+      return { allowed: false, code: 'NESTED_DISCOVERY_RESTRICTED',
+        message: 'This nested catalog has an outer tool policy. Use the legacy full catalog or inspect the outer Hotplug tree.' };
+    }
+    // Deferred operations cannot be safely rechecked against a changing OUTER
+    // nested policy. Keep the normal synchronous route for restricted proxies.
+    if (disabledSet.size && (safeArgs.execution === 'async' ||
+        (effectiveMeta.dispatcher && toolName === effectiveMeta.dispatcher.name &&
+         typeof safeArgs[effectiveMeta.dispatcher.toolParam] === 'string' &&
+         (safeArgs[effectiveMeta.dispatcher.toolParam].startsWith('@hotplug/task/') ||
+          safeArgs[effectiveMeta.dispatcher.toolParam].startsWith('@hotplug/skills/'))))) {
+      return { allowed:false, code:'NESTED_DISCOVERY_RESTRICTED',
+        message:'Deferred task operations are unavailable through a restricted nested Hotplug. Use synchronous calls.' };
+    }
+    const batchSchema = getSchemaProps(safeTools.find(t => t.name === toolName) || {}).calls;
+    if (disabledSet.size && batchSchema && batchSchema.type === 'array' &&
+        batchSchema.items && batchSchema.items.properties && batchSchema.items.properties.tool_id &&
+        Array.isArray(safeArgs.calls)) {
+      for (const item of safeArgs.calls) {
+        if (!isPlainObject(item) || typeof item.tool_id !== 'string' ||
+            item.tool_id === 'all_tools' || !effectiveMeta.dispatcher) {
+          return { allowed: false, code: 'NESTED_DISCOVERY_RESTRICTED',
+            message: 'Use the legacy direct catalog for restricted nested Hotplug discovery.' };
+        }
+        const d = effectiveMeta.dispatcher;
+        const target = { [d.toolParam]: item.tool_id, [d.argsParam]: item.arguments || {} };
+        const guard = checkToolCallAllowed(d.name, target, safeTools, discoveredNested, disabledList, options);
+        if (!guard.allowed) return guard;
+      }
+    }
     if (isPathDisabled(HOTPLUG_ROOT_SEGMENT, disabledSet) && effectiveMeta.metaTools.has(toolName)) {
       return blocked(toolName);
     }
@@ -1048,6 +1111,36 @@ function checkToolCallAllowed(toolName, args, tools, discoveredNested, disabledL
           const targetPath = joinPath([HOTPLUG_ROOT_SEGMENT, srvId, subTool]);
           if (isPathDisabled(targetPath, disabledSet)) {
             return blocked(srvId + '/' + subTool);
+          }
+          // Restrictions of a nested server use its outer path prefix.
+          // Re-check at the next dispatcher boundary.
+          const serverPath = joinPath([HOTPLUG_ROOT_SEGMENT, srvId]);
+          const childDisabled = [...disabledSet]
+            .filter(path => path.startsWith(serverPath + '/'))
+            .map(path => path.slice(serverPath.length + 1));
+          if (childDisabled.length) {
+            const child = (discoveredNested.servers || []).find(s => String(s.id || s.name) === srvId);
+            const childTools = child && Array.isArray(child.tools) ? child.tools : [];
+            const childTool = childTools.find(t => t.name === subTool);
+            const childArgs = isPlainObject(safeArgs[effectiveMeta.dispatcher.argsParam])
+              ? safeArgs[effectiveMeta.dispatcher.argsParam] : {};
+            if (!childTool) return blocked(srvId + '/' + subTool);
+            if (child.nested && child.nested.pattern !== 'none') {
+              const childMeta = resolveEffectiveMeta(child.nested, detectMetaPattern(childTools));
+              // The outer result filter does not understand deep inspector
+              // responses. Use outer catalog instead of unfiltered schemas.
+              if (!childMeta || childMeta.lister === subTool ||
+                  [childMeta.groupInspector, childMeta.leafInspector, childMeta.searchTool]
+                    .some(t => t && t.name === subTool)) {
+                return {allowed:false,code:'NESTED_DISCOVERY_RESTRICTED',
+                  message:'Use the outer Hotplug catalog for discovery of this restricted nested server.'};
+              }
+            } else if (detectMetaPattern(childTools) &&
+                       childDisabled.some(path => path.startsWith(HOTPLUG_ROOT_SEGMENT + '/') || path.startsWith(TOOLSET_ROOT_SEGMENT + '/'))) {
+              return blocked(srvId + '/' + subTool);
+            }
+            const guard = checkToolCallAllowed(subTool, childArgs, childTools, child.nested, childDisabled, options);
+            if (!guard.allowed) return guard;
           }
         }
       }
@@ -1476,6 +1569,14 @@ function filterToolCallResponse(toolName, args, result, tools, discoveredNested,
         disabledByServer.get(srvId).push(item.name);
         return false;
       }
+      const pruned = pruneSchemaForDisabledActions(item, leafPath, disabledSet);
+      if (!pruned) {
+        if (!disabledByServer.has(srvId)) disabledByServer.set(srvId, []);
+        disabledByServer.get(srvId).push(item.name);
+        return false;
+      }
+      // Keep array identity used by filter while replacing only the schema.
+      if (pruned !== item) item.inputSchema = pruned.inputSchema;
       return true;
     });
     if (disabledByServer.size > 0) {
@@ -1557,6 +1658,7 @@ function filterToolCallResponse(toolName, args, result, tools, discoveredNested,
     : [];
   const defaultGroup = requestedGroups.length === 1 ? requestedGroups[0] : '';
   const disabledOut = [];
+  let schemaChanged = false;
 
   function pruneLeafObject(item, itemName, currentGroup) {
     const matches = resolveLeafMatches(itemName, currentGroup, discoveredNested);
@@ -1570,6 +1672,7 @@ function filterToolCallResponse(toolName, args, result, tools, discoveredNested,
       disabledOut.push(itemName);
       return null;
     }
+    if (pruned !== item) schemaChanged = true;
     return pruned;
   }
 
@@ -1650,7 +1753,9 @@ function filterToolCallResponse(toolName, args, result, tools, discoveredNested,
   }
 
   const filtered = filterNode(cloneJson(extracted.data), defaultGroup, 0);
-  if (disabledOut.length === 0) return result;
+  if (disabledOut.length === 0) {
+    return schemaChanged ? writeFilteredJsonToToolResult(result, extracted, filtered) : result;
+  }
 
   const uniqueDisabled = [...new Set(disabledOut)];
   const finalPayload = isPlainObject(filtered)
@@ -2437,7 +2542,9 @@ module.exports = {
   extractSchemaSubActions,
   buildServerToolTree,
   buildCompactDisabledHierarchy,
+  buildCatalogCategoryProjection,
   collapseDisabledPaths,
+  indexServerToolTree,
   inspectServerToolTree,
   applyServerToolMutations,
   filterCatalogToolsForServer,

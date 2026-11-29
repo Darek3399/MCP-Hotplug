@@ -198,7 +198,8 @@ public sealed class TailscaleConnectionManager : IDisposable
 
         CancellationTokenSource? activeConnection;
         lock (_sync) activeConnection = _activeConnection;
-        activeConnection?.Cancel();
+        // The connection can finish and dispose its CTS after the snapshot.
+        try { activeConnection?.Cancel(); } catch (ObjectDisposedException) { }
 
         var acquired = await _operationGate.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         if (!acquired)
@@ -242,7 +243,13 @@ public sealed class TailscaleConnectionManager : IDisposable
             if (IsInitialSetupComplete && !_settings.TailscaleFunnelEnabled)
             {
                 _settings.TailscaleFunnelEnabled = true;
-                _saveSettings();
+                if (!_saveSettings())
+                {
+                    _settings.TailscaleFunnelEnabled = false;
+                    throw new InvalidOperationException(I18n.Tr(
+                        "Не удалось сохранить включение онлайн-доступа.",
+                        "Could not save the online access setting."));
+                }
             }
 
             SetStatus(TailscaleConnectionPhase.Connecting, I18n.Tr(

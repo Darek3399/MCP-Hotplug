@@ -633,12 +633,12 @@ class McpServerStateCache extends EventEmitter {
       catalog_revision: revision,
       can_self_manage: canSelfManage,
       disabled_tools_note: toolPolicy.getDisabledToolsNote(canSelfManage),
-      servers: this.getAllServers(),
+      servers: [...this.states.values()].filter(state=>!state.temporary).map(state=>this._publicState(state,true)),
       tools
     };
   }
 
-  _publicState(state) {
+  _publicState(state, forCatalog = false) {
     const effectiveTools = state.tools.length > 0 ? state.tools : state.persistedTools;
     const tree = toolPolicy.buildServerToolTree(effectiveTools, state.discoveredNested, state.disabledTools);
     const totalToolsCount = tree.totalLeafCount > 0 ? tree.totalLeafCount : effectiveTools.length;
@@ -696,6 +696,7 @@ class McpServerStateCache extends EventEmitter {
       enabledToolsCount: hideCounts ? 0 : enabledToolsCount,
       totalToolsCount: hideCounts ? 0 : totalToolsCount,
       disabledTools: disabledHierarchy,
+      ...(forCatalog && state.enabled && !hideCounts ? { catalogCategories: toolPolicy.buildCatalogCategoryProjection(tree) } : {}),
       toolsPreview: hideCounts ? [] : state.tools.slice(0, 6).map(tool => tool.name),
       updatedAt: state.updatedAt
     };

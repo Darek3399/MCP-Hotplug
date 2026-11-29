@@ -1507,8 +1507,9 @@ internal sealed class TailscaleSmartRelay : IDisposable
     {
         foreach (var kv in _activeTunnels.ToArray())
         {
-            if (_activeTunnels.TryRemove(kv.Key, out var tunnel))
-                tunnel.Abort();
+            // The owning handler removes and disposes the tunnel in its finally.
+            // Removing it here used to lose the linked cancellation source.
+            kv.Value.Abort();
         }
     }
 
@@ -1551,9 +1552,16 @@ internal sealed class TailscaleSmartRelay : IDisposable
             headerCts.CancelAfter(10000);
 
             var clientStream = client.GetStream();
-            var headerBlock = await TailscaleNetworkProbe
-                .ReadHttpHeaderBlockAsync(clientStream, 32768, headerCts.Token)
-                .ConfigureAwait(false);
+            string headerBlock;
+            // NetworkStream.ReadAsync on .NET Framework may not cancel an
+            // already pending read. Close only this client on header timeout.
+            using (headerCts.Token.Register(() => { try { client.Close(); } catch { } }))
+            {
+                headerBlock = await TailscaleNetworkProbe
+                    .ReadHttpHeaderBlockAsync(clientStream, 32768, headerCts.Token)
+                    .ConfigureAwait(false);
+            }
+            headerCts.Token.ThrowIfCancellationRequested();
 
             if (string.IsNullOrWhiteSpace(headerBlock))
                 return;

@@ -164,8 +164,10 @@ public sealed class AppUpdateService
                     int read;
                     while ((read = await input.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false)) > 0)
                     {
-                        await output.WriteAsync(buffer, 0, read, cancellationToken).ConfigureAwait(false);
                         received += read;
+                        if (update.Size > 0 && received > update.Size)
+                            throw new InvalidDataException("The downloaded installer exceeds the GitHub release asset size.");
+                        await output.WriteAsync(buffer, 0, read, cancellationToken).ConfigureAwait(false);
                         progress?.Report(new UpdateDownloadProgress
                         {
                             BytesReceived = received,
@@ -188,8 +190,9 @@ public sealed class AppUpdateService
             // Only after the new EXE is complete and verified do we replace same-version
             // content and remove older versioned installers.
             if (File.Exists(targetPath))
-                File.Delete(targetPath);
-            File.Move(temporaryPath, targetPath);
+                File.Replace(temporaryPath, targetPath, null);
+            else
+                File.Move(temporaryPath, targetPath);
             RemoveObsoleteInstallers(targetPath);
 
             update.LocalInstallerPath = targetPath;

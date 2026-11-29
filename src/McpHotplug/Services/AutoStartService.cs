@@ -25,14 +25,29 @@ public static class AutoStartService
             key.DeleteValue(LegacyBridgeValueName, false);
             if (!string.IsNullOrWhiteSpace(executablePath) && string.IsNullOrWhiteSpace(key.GetValue(ValueName) as string))
             {
-                key.SetValue(ValueName, "\"" + executablePath + "\" --autostart", RegistryValueKind.String);
+                key.SetValue(ValueName, BuildStartupCommand(executablePath!), RegistryValueKind.String);
             }
         }
 
         var value = key.GetValue(ValueName) as string;
         if (string.IsNullOrWhiteSpace(value) || string.IsNullOrWhiteSpace(executablePath)) return false;
 
-        return string.Equals(NormalizeCommand(value!), NormalizePath(executablePath!), StringComparison.OrdinalIgnoreCase);
+        if (!string.Equals(NormalizeCommand(value!), NormalizePath(executablePath!), StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // Migrate existing enabled entries without requiring the user to toggle
+        // the checkbox. Do not enable startup or take over another executable.
+        var expected = BuildStartupCommand(executablePath!);
+        if (!string.Equals(value, expected, StringComparison.Ordinal))
+        {
+            try { key.SetValue(ValueName, expected, RegistryValueKind.String); }
+            catch (Exception exception) when (exception is UnauthorizedAccessException ||
+                exception is System.Security.SecurityException || exception is System.IO.IOException)
+            {
+                ErrorLog.Write("AutoStartService.MigrateStartupCommand", exception);
+            }
+        }
+        return true;
     }
 
     public static void SetEnabled(bool enabled)
@@ -52,8 +67,11 @@ public static class AutoStartService
         if (string.IsNullOrWhiteSpace(executablePath))
             throw new InvalidOperationException("Не удалось определить путь к MCP Hotplug.");
 
-        key.SetValue(ValueName, "\"" + executablePath + "\"", RegistryValueKind.String);
+        key.SetValue(ValueName, BuildStartupCommand(executablePath!), RegistryValueKind.String);
     }
+
+    private static string BuildStartupCommand(string executablePath) =>
+        DetachedProcessLauncher.QuoteArgument(executablePath) + " --autostart";
 
     private static string NormalizeCommand(string command)
     {

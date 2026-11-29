@@ -3622,8 +3622,8 @@ public sealed class McpInfrastructureService : IDisposable
             _nextHotplugGatewayRetryUtc = DateTime.MinValue;
             _gatewayStatus = I18n.Tr("Hotplug MCP Gateway (:8004) активен.", "Hotplug MCP Gateway (:8004) is active.");
             ErrorLog.LogConnection(I18n.Tr(
-                "Hotplug MCP Gateway (:8004) запущен. Внешние инструменты: all_tools, call_tool.",
-                "Hotplug MCP Gateway (:8004) started. External tools: all_tools, call_tool."));
+                "Hotplug MCP Gateway (:8004) запущен. Внешние инструменты: all_tools, call_tool, call_tools.",
+                "Hotplug MCP Gateway (:8004) started. External tools: all_tools, call_tool, call_tools."));
             PublishCurrentSnapshot();
         }
         catch (Exception exception)
@@ -4139,7 +4139,9 @@ public sealed class McpInfrastructureService : IDisposable
                 if (!string.IsNullOrWhiteSpace(kv.Key)) startInfo.EnvironmentVariables[kv.Key] = kv.Value ?? string.Empty;
 
         var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-        var job = new WindowsJobObject(name);
+        WindowsJobObject job;
+        try { job = new WindowsJobObject(name); }
+        catch { process.Dispose(); throw; }
         var child = new ManagedChild(process, job, name);
         void CaptureOutput(string? data)
         {
@@ -4161,11 +4163,45 @@ public sealed class McpInfrastructureService : IDisposable
         {
             HandleUnexpectedExit(child);
         };
-        if (!process.Start()) { child.DisposeJob(); process.Dispose(); throw new InvalidOperationException("Не удалось запустить: " + name); }
-        job.Assign(process);
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
-        return child;
+        // The caller owns the child only after this method returns. Roll back
+        // locally if Start, Job assignment or redirected stream setup fails.
+        var started = false;
+        try
+        {
+            if (!process.Start()) throw new InvalidOperationException("Не удалось запустить: " + name);
+            started = true;
+            job.Assign(process);
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            return child;
+        }
+        catch
+        {
+            child.ExpectedExit = true;
+            try
+            {
+                if (started && !process.HasExited)
+                {
+                    ProcessTreeTerminator.TerminateDescendants(process.Id, name + " (startup rollback)");
+                    child.TryTerminateJob(out _);
+                    // Assign may have failed: terminating the empty job is not
+                    // sufficient, so also terminate the original process.
+                    if (!process.HasExited) process.Kill();
+                    if (!process.WaitForExit(3000))
+                        ErrorLog.WriteMessage("McpInfrastructureService.StartChild.Rollback", "Process did not exit: " + name);
+                }
+            }
+            catch (Exception rollbackError)
+            {
+                ErrorLog.Write("McpInfrastructureService.StartChild.Rollback", rollbackError);
+            }
+            finally
+            {
+                child.DisposeJob();
+                process.Dispose();
+            }
+            throw;
+        }
     }
 
     private static string SafeProcessId(Process process)

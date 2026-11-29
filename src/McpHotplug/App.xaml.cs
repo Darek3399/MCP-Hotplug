@@ -21,6 +21,10 @@ public partial class App : System.Windows.Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        StartMinimizedToTray = Array.Exists(e.Args, argument =>
+            string.Equals(argument, "--autostart", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(argument, "--minimized", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(argument, "--tray", StringComparison.OrdinalIgnoreCase));
         var isUpdaterHandoff = Array.Exists(e.Args, argument =>
             string.Equals(argument, "--update-handoff", StringComparison.OrdinalIgnoreCase));
         var isPostInstallLaunch = Array.Exists(e.Args, argument =>
@@ -48,7 +52,7 @@ public partial class App : System.Windows.Application
 
         if (!_ownsInstanceMutex)
         {
-            SignalExistingInstance();
+            if (!StartMinimizedToTray) SignalExistingInstance();
             _instanceMutex.Dispose();
             _instanceMutex = null;
             Shutdown();
@@ -60,10 +64,7 @@ public partial class App : System.Windows.Application
         AppPaths.EnsureDirectories();
         SkipUpdateCheck = Array.Exists(e.Args, argument =>
             string.Equals(argument, "--skip-update-check", StringComparison.OrdinalIgnoreCase));
-        StartMinimizedToTray = Array.Exists(e.Args, argument =>
-            string.Equals(argument, "--autostart", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(argument, "--minimized", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(argument, "--tray", StringComparison.OrdinalIgnoreCase));
+
         if (isUpdaterHandoff)
             AppUpdateService.CompleteUpdaterHandoff(e.Args);
         else
@@ -97,13 +98,16 @@ public partial class App : System.Windows.Application
         if (StartMinimizedToTray)
         {
             window.ShowInTaskbar = false;
-            window.WindowState = WindowState.Minimized;
+            // Create the HWND for session-end messages without showing the window.
+            new System.Windows.Interop.WindowInteropHelper(window).EnsureHandle();
         }
         else
         {
             window.Show();
             window.Activate();
         }
+        // Runtime startup must not depend on Loaded/Show.
+        _ = window.StartRuntimeAsync();
     }
 
     private void StartActivationListener()
@@ -117,13 +121,7 @@ public partial class App : System.Windows.Application
                 {
                     Dispatcher.BeginInvoke(new Action(() =>
                     {
-                        var window = MainWindow;
-                        if (window == null) return;
-                        window.ShowInTaskbar = true;
-                        if (!window.IsVisible) window.Show();
-                        if (window.WindowState == WindowState.Minimized)
-                            window.WindowState = WindowState.Normal;
-                        window.Activate();
+                        if (MainWindow is MainWindow window) window.RestoreFromTray();
                     }));
                 },
                 null,

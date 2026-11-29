@@ -3,15 +3,23 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
     [bool]$LaunchAfterPublish = $true,
-    [bool]$TestBuild = $false
+    [bool]$TestBuild = $false,
+    [switch]$InstallerPayload
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $repoRoot 'src\McpHotplug\McpHotplug.csproj'
-$output = Join-Path $repoRoot 'Work\Build\publish\win-x64'
+$output = if ($InstallerPayload) {
+    Join-Path $repoRoot 'Work\Build\installer-payload\win-x64'
+} else {
+    Join-Path $repoRoot 'Work\Build\publish\win-x64'
+}
+if ($InstallerPayload -and $LaunchAfterPublish) {
+    throw 'InstallerPayload requires LaunchAfterPublish=false. Never launch the installer staging payload.'
+}
 $diagnosticsDirectory = Join-Path $repoRoot 'Work\Diagnostics\Build'
-$diagnosticsFile = Join-Path $diagnosticsDirectory 'publish-build-diagnostics.txt'
+$diagnosticsFile = Join-Path $diagnosticsDirectory $(if ($InstallerPayload) { 'installer-payload-build-diagnostics.txt' } else { 'publish-build-diagnostics.txt' })
 
 # Use the active dotnet SDK explicitly. Some IDE terminals leave MSBuildSDKsPath
 # pointing at an older SDK (for example 8.0.300) while dotnet selects a newer one
@@ -29,15 +37,19 @@ if (-not (Test-Path -LiteralPath $project -PathType Leaf)) {
 
 # The publish directory is generated output, never a source of truth.
 # Remove it completely so files from an earlier build cannot survive into a new installer.
-$runningHotplug = @(Get-Process -Name 'MCPHotplug' -ErrorAction SilentlyContinue)
-if ($runningHotplug.Count -gt 0) {
-    Write-Host "Останавливаю запущенный MCPHotplug.exe (PID: $($runningHotplug.Id -join ', '))..." -ForegroundColor Yellow
-    $runningHotplug | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 1200
+if ($InstallerPayload) {
+    Write-Host 'Installer payload: isolated build; running Hotplug and MCP processes are left untouched.' -ForegroundColor Cyan
+} else {
+    $runningHotplug = @(Get-Process -Name 'MCPHotplug' -ErrorAction SilentlyContinue)
+    if ($runningHotplug.Count -gt 0) {
+        Write-Host "Останавливаю запущенный MCPHotplug.exe (PID: $($runningHotplug.Id -join ', '))..." -ForegroundColor Yellow
+        $runningHotplug | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 1200
+    }
+    Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='supergateway.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'roots-filter\.js|hotplug-mcp-gateway\.js|CustomGateways|filesystem-gateway\.json' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
-Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='supergateway.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match 'roots-filter\.js|hotplug-mcp-gateway\.js|CustomGateways|filesystem-gateway\.json' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 if (Test-Path -LiteralPath $output) {
     Remove-Item -LiteralPath $output -Recurse -Force
@@ -92,6 +104,8 @@ $diagnostics.Add("SDK targets: $sdkSdksDirectory")
 $diagnostics.Add("Project: $project")
 $diagnostics.Add("Configuration: $Configuration")
 $diagnostics.Add("TestBuild: $TestBuild")
+$diagnostics.Add("InstallerPayload: $InstallerPayload")
+$diagnostics.Add("Output: $output")
 $diagnostics.Add("Previous MSBuildSDKsPath: $(if ($previousMsBuildSDKsPath) { $previousMsBuildSDKsPath } else { '<not set>' })")
 $diagnostics.Add("Previous DOTNET_MSBUILD_SDK_RESOLVER_SDKS_DIR: $(if ($previousResolverSdk) { $previousResolverSdk } else { '<not set>' })")
 

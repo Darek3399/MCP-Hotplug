@@ -12,7 +12,11 @@
   #define InstallerBaseName "MCP-Hotplug-Setup-" + AppVersion
 #endif
 #define AppExeName "MCPHotplug.exe"
-#define PublishDir "..\Work\Build\publish\win-x64"
+#ifdef InstallerPayload
+  #define PublishDir "..\Work\Build\installer-payload\win-x64"
+#else
+  #define PublishDir "..\Work\Build\publish\win-x64"
+#endif
 
 [Setup]
 AppId={{17473ED1-A877-4A88-8485-A68A5DD8F646}

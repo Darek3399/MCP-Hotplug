@@ -38,6 +38,8 @@ public partial class MainWindow : Window
     private readonly SettingsStore _settingsStore = new();
     private readonly ObservableCollection<RootPathItemViewModel> _rootItems = new();
     private readonly ObservableCollection<McpServerStatusSnapshot> _serverItems = new();
+    private bool _runtimeStarted;
+    private bool _windowPresentationInitialized;
     private bool _mcpSyncRunning;
     private bool _mcpSyncPending;
     private Task? _mcpSyncTask;
@@ -96,7 +98,10 @@ public partial class MainWindow : Window
         catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
         {
             ErrorLog.Write("MainWindow.LoadSettings", exception);
-            WpfMessageBox.Show(this, exception.Message, I18n.Tr("Не удалось загрузить настройки", "Failed to load settings"), MessageBoxButton.OK, MessageBoxImage.Error);
+            if (!App.StartMinimizedToTray)
+                WpfMessageBox.Show(this, exception.Message, I18n.Tr("Не удалось загрузить настройки", "Failed to load settings"), MessageBoxButton.OK, MessageBoxImage.Error);
+            else
+                _trayIcon.ShowBalloonTip(5000, "MCP Hotplug", exception.Message, Forms.ToolTipIcon.Error);
             _settings = new AppSettings();
         }
 
@@ -125,14 +130,25 @@ public partial class MainWindow : Window
         if (LoggingEnabledCheckBox != null)
             LoggingEnabledCheckBox.IsChecked = _settings.LoggingEnabled;
 
-        Loaded += async (_, _) =>
+        Loaded += (_, _) =>
         {
+            if (_windowPresentationInitialized) return;
+            _windowPresentationInitialized = true;
             ApplyLanguage(); CaptureBaseFontSizes(this);
             ApplyFontScale(FontScaleSlider.Value);
             if (LoggingEnabledCheckBox != null)
                 LoggingEnabledCheckBox.IsChecked = _settings.LoggingEnabled;
-            InitializeAutoLogRefresh();
             UpdateResponsiveLayout();
+        };
+    }
+
+    internal async Task StartRuntimeAsync()
+    {
+        if (_runtimeStarted || _exitRequested || _cleanupStarted || _cleanupCompleted) return;
+        _runtimeStarted = true;
+        try
+        {
+            InitializeAutoLogRefresh();
             ErrorLog.LogApp(I18n.Tr("MCP Hotplug запущен.", "MCP Hotplug started."));
             FooterStatusText.Text = I18n.Tr("Оркестратор запущен.", "Orchestrator started.");
             UpdateTailscaleUi();
@@ -141,17 +157,16 @@ public partial class MainWindow : Window
                 _ = CheckForUpdatesAsync(showUpToDateStatus: false);
             _tailscaleManager.Start(_mcpInfrastructure.IsReady);
             await SyncMcpInfrastructureAsync(forceRetryQuarantined: true);
+            if (_exitRequested || _cleanupStarted || _cleanupCompleted) return;
             var dependencyReport = McpDependencyResolver.GetCachedReport();
             if (dependencyReport != null && !dependencyReport.CoreReady)
-            {
                 FooterStatusText.Text = I18n.Tr("Нет зависимости: Node.js", "Missing dependency: Node.js");
-            }
-            if (App.StartMinimizedToTray && !_exitRequested && !_cleanupStarted && !_cleanupCompleted && !IsVisible)
-            {
-                ShowInTaskbar = false;
-                WindowState = WindowState.Minimized;
-            }
-        };
+        }
+        catch (Exception exception)
+        {
+            ErrorLog.Write("MainWindow.StartRuntimeAsync", exception);
+            FooterStatusText.Text = I18n.Tr("Ошибка запуска: ", "Startup error: ") + exception.Message;
+        }
     }
 
     private void RebuildRootItemsFromSettings()
@@ -2030,7 +2045,7 @@ public partial class MainWindow : Window
             DashboardUrlText.Text = _tailscaleManager.StatusText;
     }
 
-    private void RestoreFromTray()
+    internal void RestoreFromTray()
     {
         if (_cleanupStarted || _cleanupCompleted) return;
         ShowInTaskbar = true;
@@ -2201,7 +2216,9 @@ public partial class MainWindow : Window
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(installerPath) &&
+        // A background update must not surface a dialog on a hidden tray window.
+        // The verified installer remains available through the existing update button.
+        if (!string.IsNullOrWhiteSpace(installerPath) && IsVisible &&
             !_exitRequested && !_cleanupStarted && !_cleanupCompleted)
         {
             await PromptAndInstallUpdateAsync();
@@ -2782,6 +2799,17 @@ public partial class MainWindow : Window
 
     private bool SaveSettings()
     {
+        // Tailscale callbacks can arrive after ConfigureAwait(false).
+        // Serialize settings snapshots on the UI dispatcher, which owns the
+        // controls and root collection. Never block shutdown on this callback.
+        if (!Dispatcher.CheckAccess())
+        {
+            if (_cleanupStarted || _cleanupCompleted || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                return false;
+            try { return Dispatcher.Invoke(new Func<bool>(SaveSettings)); }
+            catch (InvalidOperationException) { return false; }
+            catch (OperationCanceledException) { return false; }
+        }
         try
         {
             _settings.AllowedRoots = _rootItems.Select(r => r.Path).ToList();
@@ -2793,7 +2821,10 @@ public partial class MainWindow : Window
         catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException || exception is ArgumentException)
         {
             ErrorLog.Write("MainWindow.SaveSettings", exception);
-            WpfMessageBox.Show(this, exception.Message, I18n.Tr("Не удалось сохранить настройки", "Failed to save settings"), MessageBoxButton.OK, MessageBoxImage.Error);
+            if (IsVisible)
+                WpfMessageBox.Show(this, exception.Message, I18n.Tr("Не удалось сохранить настройки", "Failed to save settings"), MessageBoxButton.OK, MessageBoxImage.Error);
+            else
+                FooterStatusText.Text = I18n.Tr("Не удалось сохранить настройки: ", "Failed to save settings: ") + exception.Message;
             return false;
         }
     }

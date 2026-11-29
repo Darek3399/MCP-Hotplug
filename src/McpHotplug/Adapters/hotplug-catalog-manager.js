@@ -2,6 +2,8 @@
 
 const crypto = require('node:crypto');
 const toolPolicy = require('./mcp-tool-policy');
+const discovery = require('./hotplug-discovery');
+const { validate } = require('./hotplug-schema-validator');
 
 const SOURCE_META_KEY = 'com.mcphotplug/source';
 
@@ -38,9 +40,9 @@ class ToolCatalogManager {
     this.lastSnapshot = null;
   }
 
-  async getCatalog() {
+  async getCatalog(cacheOnly = false) {
     try {
-      const result = await this.routerClient.getCachedCatalog();
+      const result = await this.routerClient.getCachedCatalog(cacheOnly);
       if (!Array.isArray(result.tools) || !Array.isArray(result.servers))
         throw new Error('Internal router cache API returned an invalid catalog.');
 
@@ -93,7 +95,16 @@ class ToolCatalogManager {
         };
         if (Number.isInteger(item.totalToolsCount)) entry.total_tools_count = item.totalToolsCount;
         if (allToolsDisabled) entry.all_tools_disabled = true;
-        if (disabledTools.length > 0) entry.disabled_tools = disabledTools;
+        // Full internal hierarchy above is retained for the disabled lookup.
+        // Only model-facing metadata is compacted.
+        if (entry.enabled) {
+          const projection = item.catalogCategories;
+          if (projection) {
+            if (projection.enabledCategories.length) entry.enabled_categories = projection.enabledCategories;
+            if (projection.disabledCategories.length) entry.disabled_categories = projection.disabledCategories;
+            if (projection.disabledTools.length) entry.disabled_tools = projection.disabledTools;
+          } else if (disabledTools.length > 0) entry.disabled_tools = disabledTools;
+        }
         return entry;
       }).filter(item => item.id);
 
@@ -251,7 +262,9 @@ class ToolCatalogManager {
     };
   }
 
-  async getSnapshot() {
+  async getSnapshot(args = {}) {
+    const errors = validate(discovery.INPUT_SCHEMA, args);
+    if (errors.length) throw new Error('Invalid discovery arguments: ' + errors.join('; '));
     const catalog = await this.getCatalog();
     return catalog.snapshot;
   }

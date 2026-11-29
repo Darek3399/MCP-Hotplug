@@ -262,6 +262,12 @@ internal sealed class UnrealBuildPipeline : IDisposable
             job = new JobState(id, target.Clone(), "launch_only", launchAfter: true, forceClose: false, buildBatchPath: string.Empty);
             _jobsById[id] = job;
             _jobOrder.Add(id);
+            while (_jobOrder.Count > 20)
+            {
+                var oldest = _jobOrder[0];
+                _jobOrder.RemoveAt(0);
+                _jobsById.Remove(oldest);
+            }
             _activeJob = job;
         }
 
@@ -279,6 +285,16 @@ internal sealed class UnrealBuildPipeline : IDisposable
         }
 
         var normalizedSource = string.Equals(source, "editor", StringComparison.OrdinalIgnoreCase) ? "editor" : "build";
+        if (!string.IsNullOrWhiteSpace(jobId) && job == null)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["found"] = false,
+                ["job_id"] = jobId,
+                ["source"] = normalizedSource,
+                ["message"] = "No build job matches the supplied job_id."
+            };
+        }
         var effectiveTail = Math.Max(1, Math.Min(300, tail <= 0 ? 60 : tail));
         string? logPath = null;
 
@@ -287,7 +303,8 @@ internal sealed class UnrealBuildPipeline : IDisposable
             logPath = job?.BuildLogPath;
             if (string.IsNullOrWhiteSpace(logPath) || !File.Exists(logPath))
             {
-                logPath = FindLatestFileInDirectory(AppPaths.UnrealBuildLogsDirectory, "*.log");
+                if (string.IsNullOrWhiteSpace(jobId))
+                    logPath = FindLatestFileInDirectory(AppPaths.UnrealBuildLogsDirectory, "*.log");
             }
         }
         else
@@ -1091,8 +1108,8 @@ internal sealed class UnrealBuildPipeline : IDisposable
 
     private JobState? ResolveJobLocked(string? jobId)
     {
-        if (!string.IsNullOrWhiteSpace(jobId) && _jobsById.TryGetValue(jobId!.Trim(), out var exact))
-            return exact;
+        if (!string.IsNullOrWhiteSpace(jobId))
+            return _jobsById.TryGetValue(jobId!.Trim(), out var exact) ? exact : null;
         if (_activeJob != null) return _activeJob;
         if (_jobOrder.Count > 0 && _jobsById.TryGetValue(_jobOrder[_jobOrder.Count - 1], out var latest))
             return latest;
