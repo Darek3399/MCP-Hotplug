@@ -8,9 +8,9 @@
 <div align="center">
   <br clear="all">
   <img style="display: block; margin: 18px auto -16px;" src="src/McpHotplug/Resources/MCPHotplug.ico" width="72" height="72" alt="MCP Hotplug">
-  <h1 style="margin-top: 0;">mcp<b>Hotplug</b></h1>
+  <h1 style="margin-top: 0;">MCP Hotplug</h1>
 
-  <h3>One endpoint for all your MCP servers. Switch tools without restarting the chat.</h3>
+  <h3>One AI chat. All your tools.</h3>
 
   <p>
     MCP Hotplug combines local and remote MCP servers in one Windows app.<br>
@@ -18,12 +18,13 @@
   </p>
 
   <p>
-    <a href="#quick-start"><img src="https://img.shields.io/badge/WinGet-Darek3399.MCPHotplug-0078D4?logo=windows&logoColor=white" alt="WinGet package"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2ea44f?logo=opensourceinitiative&logoColor=white" alt="MIT License"></a>
     <a href="https://mcp.so/server/MCP-Hotplug/Darek3399"><img src="https://img.shields.io/badge/MCP.so-MCP_Hotplug-f97316?logo=modelcontextprotocol&logoColor=white" alt="MCP Hotplug on MCP.so"></a>
     <a href="https://glama.ai/mcp/servers/Darek3399/MCP-Hotplug"><img src="https://glama.ai/mcp/servers/Darek3399/MCP-Hotplug/badges/score.svg?v=2" alt="MCP Hotplug score on Glama"></a>
   </p>
 
+
+  <p><a href="https://darek3399.github.io/MCP-Hotplug/">Official website</a> · <a href="https://github.com/Darek3399/MCP-Hotplug/releases/latest">Download for free</a></p>
 
   <p><sub>Windows 10/11 · No public tunnel is required for local desktop clients</sub></p>
 </div>
@@ -34,24 +35,20 @@
 
 ## Why MCP Hotplug?
 
-- **One stable gateway instead of juggling configs.** Connect local STDIO (`npx`, `uvx`, `python`) and remote HTTP servers once through `http://127.0.0.1:8004/mcp` (or the built-in STDIO bridge). To any AI client, it looks like a single steady MCP.<br><br>
-- **Cut token burn and skip tool caps.** At startup, your AI sees only 2 tools (`all_tools` and `call_tool`) instead of a hundred schemas. Tool descriptions load on demand and only from servers currently switched on. You can disable specific tools or nested toolsets in the UI (with `Ctrl+Z`/`Ctrl+Y`)—the AI only sees compact names of disabled tools without wasting tokens on heavy JSON schemas.<br><br>
-- **Toggle servers and presets mid-chat.** Turn MCP servers or task presets on and off in one click on the fly. Keep typing in the exact same conversation without editing JSON files, restarting your client, or refreshing browser tabs.<br><br>
-- **Let your AI agent manage its own tools.** With the optional `Hotplug Control MCP`, the agent can independently enable or disable the servers, categories, and individual tools it needs for each task.<br><br>
-- **Auto-standby for Unreal Engine 5.8 (`:8000`), Blender, Unity, and IDEs.** Close your 3D editor or crash during a compile, and the AI session stays intact. The server drops into `WAITING`, reconnects on its own when the app comes back, and lets you launch programs in any order (built-in `Unreal MCP` profile included).<br><br>
-- **One static HTTPS URL for browser AI (ChatGPT, Gemini, Grok, claude.ai).** Built-in `Tailscale Funnel` (isolated with `accept-dns=false` so it will not touch your Windows DNS) turns your local servers into one permanent HTTPS link that never changes between launches.<br><br>
-- **Zero leftover `node.exe` or `uvx.exe` zombies in Task Manager.** Flipping a server off terminates the entire child process tree via a `Windows Job Object`, so nothing stays stuck eating RAM.<br><br>
-- **Batteries-included `.exe` with clean disk isolation.** Standard Windows installer with bundled `Node.js`, `uvx`, `Filesystem MCP`, and `Binary MCP`. Any `npm`, `uv`, and `pip` packages, caches, and isolated environments are downloaded strictly into the app folder and wipe cleanly if you remove a server later.
+- Connect compatible local STDIO and remote HTTP MCP servers through one gateway. Switch servers, tools and presets during a conversation.
+- Reduce context overhead: the assistant discovers the catalog on demand, and you can disable unused tools.
+- Hotplug monitors connected apps and reconnects when they return online. Interrupted calls may need to be repeated deliberately.
+- **Hotplug Control MCP** lets an assistant manage servers and tools with your permission.
+- **Unreal Build MCP** (introduced in 1.1.0) can close the editor, rebuild a C++ project, relaunch Unreal and check readiness. Build errors or blocking dialogs may require attention.
+- The Windows installer includes Node.js, uvx, Filesystem MCP and Binary MCP. Managed child processes are cleaned up when servers stop.
 
-> *No tunnel is needed for local desktop clients (Claude Desktop, Cursor, Windsurf, etc.). Point them straight to `http://127.0.0.1:8004/mcp`.*
+Example workflows: game engines (Unreal Engine, Unity, Godot), 3D and design, CAD, coding, browsers and files. Each app requires a compatible MCP integration.
+
+> Compatible local clients need no public tunnel: `http://127.0.0.1:8004/mcp`.
 
 ## Quick start
 
-1. Download the installer from the [latest release page](https://github.com/Darek3399/MCP-Hotplug/releases/latest), or install via **WinGet**:
-
-   ```powershell
-   winget install Darek3399.MCPHotplug
-   ```
+1. Download the installer from the [latest release page](https://github.com/Darek3399/MCP-Hotplug/releases/latest). The [WinGet submission is awaiting approval](https://github.com/microsoft/winget-pkgs/pull/481837).
 2. Install and launch MCP Hotplug.
 3. Open **MCP Services** and add an MCP server. You can paste its configuration from the server documentation.
 4. Click **Verify & Add**. If the server depends on an app that is currently closed, choose **Save Without Check**.
@@ -127,6 +124,10 @@ For the built-in Filesystem MCP and Binary MCP servers, choose which folders are
 
 Enable the optional `Hotplug Control MCP` server to let the AI batch-toggle servers, categories, and tools dynamically for complex tasks. It is disabled by default and protected from disabling itself.
 
+### Automated Unreal Engine rebuilds
+
+The built-in Unreal Build MCP manages editor shutdown, C++ compilation and relaunch. Its tools include `rebuild_project`, `get_build_status`, `get_build_log` and `unreal_editors` for tracking results and diagnosing failures. Built-in rebuilds for other engines are not implemented yet.
+
 ## How it works
 
 <p>
@@ -140,7 +141,7 @@ Enable the optional `Hotplug Control MCP` server to let the AI batch-toggle serv
 
 ## Tools
 
-Hotplug exposes two meta-tools — `all_tools` and `call_tool` — for discovering and calling tools from connected servers. This avoids sending every server's tool description to the client at once; the actual effect depends on the client and model.
+In stable release 1.1.0, Hotplug exposes two meta-tools — `all_tools` and `call_tool` — for discovering and calling tools from connected servers. This avoids sending every server's tool description to the client at once; the actual effect depends on the client and model.
 
 - **`all_tools`** — returns the latest cached tool catalog snapshot from enabled MCP servers, including `tool_id`, `inputSchema`, per-server status, `catalog_revision`, and a compact name-only `disabled_tools` list.
 - **`call_tool`** — validates arguments against the cached `inputSchema` and routes the call to the target server using `tool_id`, `catalog_revision`, and `arguments`.
@@ -150,7 +151,7 @@ Hotplug exposes two meta-tools — `all_tools` and `call_tool` — for discoveri
 - **Third-party MCP servers** run on your computer as your Windows user. Only add commands and servers you trust.
 - **Filesystem and Binary MCP** can read, modify, and delete files in allowed folders. Avoid granting access to the entire drive unless needed.
 - **Hotplug Control MCP** is disabled by default. Enable it only if you want to grant the AI permission to manage your server/tool configurations.
-- **Tailscale Funnel** exposes a public URL. Do not share it publicly, and disable Funnel when you do not need remote access.
+- **Tailscale Funnel** exposes a public URL. Funnel is not an MCP authentication layer. Do not expose sensitive tools without suitable access controls.
 - **Server secrets** — environment variables and authorization headers — are stored locally. According to the project's current documentation, they are stored in plain text; keep this in mind when handling keys and tokens.
 
 See [SECURITY.md](SECURITY.md) for details.
@@ -167,7 +168,7 @@ See [SECURITY.md](SECURITY.md) for details.
 - **UI languages:** Russian and English.
 - **MCP transports:** STDIO and HTTP.
 - **Local endpoint:** `http://127.0.0.1:8004/mcp`.
-- **Built-in servers:** Filesystem MCP, Binary MCP, Unreal MCP, Hotplug Control MCP.
+- **Built-in servers:** Filesystem MCP, Binary MCP, Unreal MCP, Unreal Build MCP, Hotplug Control MCP.
 - **Meta-tools:** `all_tools` and `call_tool`.
 - **Optional remote access:** Tailscale Funnel.
 - **Child-process management:** Windows Job Objects.
