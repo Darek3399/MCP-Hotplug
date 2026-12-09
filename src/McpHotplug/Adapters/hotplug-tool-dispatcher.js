@@ -2,61 +2,109 @@
 
 const { validate: validateSchema } = require('./hotplug-schema-validator');
 const toolPolicy = require('./mcp-tool-policy');
+const discovery = require('./hotplug-discovery');
 
 const MAX_BATCH_CALLS = 50;
-const MAX_PARALLEL_CONCURRENCY = 6;
+const MAX_PARALLEL_CONCURRENCY = 8;
 
 function toolError(code, message, details = {}) {
   const payload = { code, message, ...details };
   return {
     isError: true,
-    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    content: [{ type: 'text', text: discovery.encodeToon(payload) }],
     structuredContent: payload
   };
 }
 
-function extractBatchItemPayload(mcpResult, index, extraContentBlocks) {
+function normalizeJsonNumbers(json) {
+  return json.replace(/"(?:\\.|[^"\\])*"|(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?/g,
+    (token, sign, whole, fraction = '', exponent = '0') => {
+      if (whole === undefined) return token;
+      const digits = (whole + fraction).replace(/^0+/, '');
+      if (!digits) return sign + '0';
+      const significand = digits.replace(/0+$/, '');
+      const power = Number(exponent);
+      const scale = power + (digits.length - significand.length - fraction.length);
+      if (!Number.isSafeInteger(power) || !Number.isSafeInteger(scale)) return token;
+      return sign + significand + 'e' + scale;
+    });
+}
+
+function parseJsonText(raw) {
+  if (typeof raw !== 'string') return undefined;
+  const text = raw.trim();
+  if (!text.startsWith('{') && !text.startsWith('[')) return undefined;
+  try {
+    const value = JSON.parse(text);
+    // Compare the decimal tokens exactly so harmless forms like 52.0 match 52.
+    // Keep the source if parsing rounded a number or removed duplicate keys.
+    const compact = text.replace(/"(?:\\.|[^"\\])*"|[ \t\r\n]+/g, token =>
+      token.startsWith('"') ? token : '');
+    const serialized = JSON.stringify(value);
+    if (serialized === compact ||
+        normalizeJsonNumbers(serialized) === normalizeJsonNumbers(compact)) return value;
+  } catch (_) {}
+  return undefined;
+}
+
+function isRawFileReadTool(toolName) {
+  return toolName === 'read_text_file' || toolName === 'read_file';
+}
+
+function unwrapContentEnvelope(data, originalToolName) {
+  const value = data && typeof data === 'object' && !Array.isArray(data) &&
+    Object.keys(data).length === 1 && typeof data.content === 'string' ? data.content : data;
+  return isRawFileReadTool(originalToolName) ? value : parseJsonText(value) ?? value;
+}
+
+function convertResultToToon(result, originalToolName) {
+  if (!result || !Array.isArray(result.content) || isRawFileReadTool(originalToolName)) return result;
+
+  const content = result.content.map(block => {
+    if (block?.type !== 'text') return block;
+    const value = parseJsonText(block.text);
+    return value === undefined ? block : { ...block, text: discovery.encodeToon(value) };
+  });
+  const hasText = content.some(block => block?.type === 'text');
+  if (!hasText && result.structuredContent !== undefined) {
+    const value = unwrapContentEnvelope(result.structuredContent, originalToolName);
+    content.unshift({ type: 'text', text: typeof value === 'string' ? value : discovery.encodeToon(value) });
+  }
+  return { ...result, content };
+}
+
+function extractBatchItemPayload(mcpResult, extraContentBlocks, originalToolName) {
   if (!mcpResult || typeof mcpResult !== 'object') {
     return { isError: true, result: { code: 'INVALID_RESULT', message: 'Tool returned an invalid result.' } };
   }
-  const isError = mcpResult.isError === true;
   const content = Array.isArray(mcpResult.content) ? mcpResult.content : [];
-  const textParts = [];
-  let attachmentsCount = 0;
-
+  const text = [];
+  const before = extraContentBlocks.length;
   for (const block of content) {
     if (!block || typeof block !== 'object') continue;
-    if (block.type === 'text' && typeof block.text === 'string') {
-      textParts.push(block.text);
-    } else {
-      attachmentsCount += 1;
-      extraContentBlocks.push(block);
-    }
+    if (block.type === 'text' && typeof block.text === 'string') text.push(block.text);
+    else extraContentBlocks.push(block);
   }
 
-  let data;
-  if (mcpResult.structuredContent !== undefined) {
-    data = mcpResult.structuredContent;
-  } else if (textParts.length === 1) {
-    const raw = textParts[0];
-    const trimmed = raw.trim();
-    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-      try {
-        data = JSON.parse(trimmed);
-      } catch (_) {
-        data = raw;
-      }
-    } else {
-      data = raw;
-    }
-  } else if (textParts.length > 1) {
-    data = textParts.join('\n');
-  } else {
-    data = null;
+  const isError = mcpResult.isError === true;
+  const rawFile = isRawFileReadTool(originalToolName);
+  const structured = mcpResult.structuredContent;
+  const value = structured === undefined ? undefined : unwrapContentEnvelope(structured, originalToolName);
+  let data = value;
+  if (structured === undefined) {
+    data = text.length ? text.join('\n') : null;
+    if (text.length === 1 && !rawFile) data = parseJsonText(text[0]) ?? data;
   }
-
   const entry = { isError, result: data };
-  if (attachmentsCount > 0) entry.attachments_count = attachmentsCount;
+  if (structured !== undefined && text.length) {
+    const serialized = rawFile ? [] : [value, structured].map(item => JSON.stringify(item));
+    const toon = rawFile ? undefined : discovery.encodeToon(value);
+    const extraText = text.filter(line => line !== value && line !== toon &&
+      (rawFile || !serialized.includes(JSON.stringify(parseJsonText(line)))));
+    if (extraText.length) entry.text = extraText;
+  }
+  const attachmentsCount = extraContentBlocks.length - before;
+  if (attachmentsCount) entry.attachments_count = attachmentsCount;
   return entry;
 }
 
@@ -67,7 +115,7 @@ class HotplugToolDispatcher {
     this.localToolHandler = () => null;
   }
 
-  async call({ toolId, catalogRevision, arguments: toolArguments }) {
+  async call({ toolId, catalogRevision, arguments: toolArguments, formatText = true }) {
     let descriptor = this.catalogManager.getCachedDescriptor(toolId);
     if (!descriptor) {
       try { await this.catalogManager.getCatalog(true); } catch (_) {}
@@ -93,6 +141,7 @@ class HotplugToolDispatcher {
     try {
       currentDescriptor = await this.catalogManager.getCurrentServerToolDescriptor(descriptor);
     } catch (error) {
+      if (error.code === 'CATALOG_CHANGED') return toolError(error.code, error.message, { requested_tool_id: toolId });
       return toolError(
         'SERVER_CACHE_UNAVAILABLE',
         'Hotplug could not read the selected server cache entry. No upstream MCP request was made.',
@@ -123,11 +172,17 @@ class HotplugToolDispatcher {
     const args = toolArguments && typeof toolArguments === 'object' && !Array.isArray(toolArguments)
       ? toolArguments : {};
 
-    const validationErrors = validateSchema(currentDescriptor.inputSchema, args);
+    let schema;
+    try { schema = await this.catalogManager.schemaFor(currentDescriptor); }
+    catch (error) {
+      return toolError(error.code === 'TOOL_VERSION_CHANGED' ? 'CATALOG_CHANGED' : 'SCHEMA_UNAVAILABLE',
+        error.message, { requested_tool_id: toolId, executed: false });
+    }
+    const validationErrors = validateSchema(schema, args);
     if (validationErrors.length > 0) {
       return toolError(
         'INVALID_ARGUMENTS',
-        'Arguments do not match the selected tool inputSchema. Correct the listed paths and retry call_tool.',
+        'Arguments do not match the selected tool inputSchema. Correct the listed paths and retry the item in call_tools.',
         {
           requested_tool_id: toolId,
           server_id: descriptor.serverId,
@@ -137,11 +192,18 @@ class HotplugToolDispatcher {
     }
 
     try {
+      let nativeArgs = args;
+      if (currentDescriptor.route) {
+        const { dispatcher, group, name, nativeName } = currentDescriptor.route;
+        nativeArgs = { [dispatcher.toolParam]: dispatcher.groupParam && group ? name : nativeName,
+          [dispatcher.argsParam]: args };
+        if (group && dispatcher.groupParam) nativeArgs[dispatcher.groupParam] = group;
+      }
       const response = await this.routerClient.callServerTool(
         descriptor.serverId,
-        descriptor.originalName,
+        currentDescriptor.originalName,
         currentDescriptor.serverRevision,
-        args
+        nativeArgs
       );
       const result = response && response.result;
       if (!result || typeof result !== 'object') {
@@ -156,8 +218,8 @@ class HotplugToolDispatcher {
 
         if (/unknown tool|no such tool|tool\s+(?:not found|not available|disabled)|tool.{0,40}(?:not found|not available|disabled)|method not found|unknown method|инструмент.{0,40}(?:не найден|недоступ|отключ)|(?:не найден|недоступ|отключ).{0,40}инструмент/i.test(errorText)) {
           return toolError(
-            'TOOL_NOT_AVAILABLE',
-            'The selected upstream tool is no longer available in the cache. Call all_tools to read the latest cached catalog; the Poll Manager updates it on the worker’s independent schedule.',
+            'UPSTREAM_TOOL_ERROR',
+            'The upstream server rejected the selected command.',
             { requested_tool_id: toolId, server_id: descriptor.serverId, upstream_message: errorText }
           );
         }
@@ -170,7 +232,7 @@ class HotplugToolDispatcher {
           );
         }
       }
-      return result;
+      return formatText ? convertResultToToon(result, descriptor.originalName) : result;
     } catch (error) {
       const code = error && typeof error.code === 'string' ? error.code : '';
       if (code === 'TOOL_DISABLED') {
@@ -248,7 +310,6 @@ class HotplugToolDispatcher {
             tool_id: toolId,
             ok: true,
             mcpResult: {
-              content: [{ type: 'text', text: JSON.stringify(snapshot) }],
               structuredContent: snapshot
             }
           };
@@ -274,7 +335,8 @@ class HotplugToolDispatcher {
         const mcpResult = this.localToolHandler(toolId,itemArgs) || await this.call({
           toolId,
           catalogRevision: itemRevision,
-          arguments: itemArgs
+          arguments: itemArgs,
+          formatText: false
         });
         return {
           index,
@@ -357,7 +419,10 @@ class HotplugToolDispatcher {
         continue;
       }
 
-      const extracted = extractBatchItemPayload(entry.mcpResult, i, extraContentBlocks);
+      const sepIdx = entry.tool_id.indexOf('::');
+      let originalName = sepIdx >= 0 ? entry.tool_id.slice(sepIdx + 2) : entry.tool_id;
+      try { originalName = decodeURIComponent(originalName); } catch (_) {}
+      const extracted = extractBatchItemPayload(entry.mcpResult, extraContentBlocks, originalName);
       const ok = !extracted.isError;
       if (ok) succeeded += 1;
       else failed += 1;
@@ -369,6 +434,7 @@ class HotplugToolDispatcher {
         ok,
         result: extracted.result
       };
+      if (extracted.text) out.text = extracted.text;
       if (extracted.attachments_count) out.attachments_count = extracted.attachments_count;
       results.push(out);
     }
@@ -383,7 +449,7 @@ class HotplugToolDispatcher {
     };
 
     const content = [
-      { type: 'text', text: JSON.stringify(summary) },
+      { type: 'text', text: discovery.encodeToon(summary) },
       ...extraContentBlocks
     ];
 

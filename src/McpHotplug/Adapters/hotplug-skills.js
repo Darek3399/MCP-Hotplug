@@ -1,4 +1,6 @@
 'use strict';
+
+const { encodeToon } = require('./hotplug-discovery');
 const crypto=require('node:crypto');
 const fs=require('node:fs');
 const EXT='io.modelcontextprotocol/skills';
@@ -13,10 +15,10 @@ const error=(message,code=-32602)=>Object.assign(new Error(message),{code});
 const hints={ttlMs:300000,cacheScope:'private'};
 const BUILTIN=[
   {name:'hotplug-discovery',description:'Find and invoke MCP tools using the cached catalog, without loading every schema.',
-    body:'# Hotplug discovery\n\nCall all_tools with no arguments. Full schemas are returned for enabled executable tools. Fully disabled categories appear by name only; disabled leaves in mixed categories appear by name. Use Hotplug Control list_tools for an exact category inventory when necessary and manage_tools only with permission. For nested tools use their native inspector and dispatcher. Never repeat an uncertain mutation.\n',
+    body:'# Hotplug discovery\n\nUse all_tools({}) for servers and categories. Select path or search to get executable IDs. Select tool_id for the exact schema. Pass the returned ID and arguments in a call_tools item.\n',
     files:{'references/navigation.md':'# Navigation\n\nInspect the compact catalog first. If a disabled category must be investigated, explicitly request its inventory with Hotplug Control list_tools. Use the exact returned names. Do not call disabled capabilities directly.\n'}},
   {name:'hotplug-batch-tasks',description:'Execute independent or ordered MCP calls and track explicitly deferred batches.',
-    body:'# Batch calls\n\nPrefer call_tools when two or more calls are needed. Sequential is the default; only independent operations may run in parallel. For a long-running batch, execution=async starts a task if deferred results are appropriate. Poll the returned task identifier; do not repeat the original operation. Cancellation does not undo already dispatched work. Check per-item results. Unreal build jobs and other upstream job APIs remain separate from Hotplug batch tasks.\n'}
+    body:'# Batch calls\n\nUse call_tools for one or more calls. Sequential is the default; only independent operations may run in parallel. For a long-running batch, execution=async starts a task if deferred results are appropriate. Poll the returned task identifier; do not repeat the original operation. Cancellation does not undo already dispatched work. Check per-item results. Unreal build jobs and other upstream job APIs remain separate from Hotplug batch tasks.\n'}
 ];
 function safeName(s){return typeof s==='string'&&s.length<=64&&/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(s);}
 function safePath(s){return typeof s==='string'&&s.length<=240&&s.split('/').every(p=>p!=='.'&&p!=='..'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(p));}
@@ -106,7 +108,7 @@ function fallback(registry,toolId,args){
   try{
     if(!isObject(args)||Object.keys(args).some(k=>!(method==='skills/list'?['cursor']:['uri']).includes(k)))throw error('Invalid skill arguments.');
     const value=registry.handle(method,args);
-    return {content:[{type:'text',text:JSON.stringify(value)}],structuredContent:value};
+    return {content:[{type:'text',text:encodeToon(value)}],structuredContent:value};
   }catch(e){return {isError:true,content:[{type:'text',text:e.message}],structuredContent:{code:'SKILL_ERROR',message:e.message}};}
 }
 module.exports={EXT,BUILTIN,createRegistry,createDefaultRegistry,capabilities,fallback,LIST,GET,READ};

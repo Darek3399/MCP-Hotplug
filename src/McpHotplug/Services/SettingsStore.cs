@@ -15,6 +15,7 @@ public sealed class SettingsStore
     public const string BuiltInBinaryId = "binary";
     public const string BuiltInHotplugControlId = "hotplug_control";
     public const string BuiltInUnrealBuildId = "unreal_build";
+    public const string BuiltInPythonId = "python";
 
     public AppSettings Load()
     {
@@ -85,6 +86,7 @@ public sealed class SettingsStore
         if (!settings.BinaryMcpEnabled.HasValue) settings.BinaryMcpEnabled = false;
         if (!settings.HotplugControlMcpEnabled.HasValue) settings.HotplugControlMcpEnabled = false;
         if (!settings.UnrealBuildMcpEnabled.HasValue) settings.UnrealBuildMcpEnabled = false;
+        if (!settings.PythonMcpEnabled.HasValue) settings.PythonMcpEnabled = false;
 
         var normalizedDisabled = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         if (settings.DisabledToolsByServer != null)
@@ -116,7 +118,8 @@ public sealed class SettingsStore
             BuiltInFilesystemId,
             BuiltInBinaryId,
             BuiltInHotplugControlId,
-            BuiltInUnrealBuildId
+            BuiltInUnrealBuildId,
+            BuiltInPythonId
         };
 
         foreach (var server in settings.CustomServers)

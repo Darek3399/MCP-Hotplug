@@ -28,7 +28,7 @@ function createPlan(opts,env={},deps={isAbsolute:path.isAbsolute,exists:fs.exist
   if(!opts||!['doctor','run','plan'].includes(opts.mode))throw Error('Invalid mode.');
   const id=opts.tunnelId||env.CONTROL_PLANE_TUNNEL_ID;
   if(typeof id!=='string'||!/^tunnel_[a-zA-Z0-9]{8,128}$/.test(id))throw Error('Provide a valid Platform tunnel ID.');
-  if(!Number.isInteger(opts.port)||opts.port<1024||opts.port>65535||[8000,8001,8003,8005,8006].includes(opts.port))throw Error('Use the public Hotplug gateway port (normally 8004), not an internal server port.');
+  if(!Number.isInteger(opts.port)||opts.port<1024||opts.port>65535||[8000,8001,8003,8005,8006,8007].includes(opts.port))throw Error('Use the public Hotplug gateway port (normally 8004), not an internal server port.');
   const client=opts.client;
   if(typeof client!=='string'||!deps.isAbsolute(client)||!/^tunnel-client(?:\.exe)?$/i.test(client.split(/[\\/]/).pop())||!deps.exists(client))throw Error('Provide the absolute path to an installed official tunnel-client binary.');
   if(opts.mode==='run'&&!opts.confirm)throw Error('Running a tunnel requires --confirm. This exposes the selected MCP gateway to the associated authorized OpenAI workspace.');
@@ -72,7 +72,7 @@ function publicPlan(plan){
 }
 function validateHealth(body){
   return body&&body.status==='ok'&&body.service==='MCP Hotplug Gateway'&&
-    Array.isArray(body.externalTools)&&['all_tools','call_tool','call_tools'].every(t=>body.externalTools.includes(t));
+    Array.isArray(body.externalTools)&&['all_tools','call_tools'].every(t=>body.externalTools.includes(t));
 }
 function checkGateway(endpoint){
   const url=new URL(endpoint);

@@ -33,6 +33,7 @@ public sealed class TailscaleConnectionManager : IDisposable
     private static readonly TimeSpan SetupRetryInterval = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan RecoveryCheckInterval = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan OnlineLocalHealthInterval = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan UiDisconnectGracePeriod = TimeSpan.FromSeconds(5);
 
     private readonly TailscaleService _service = new();
     private readonly TailscaleSmartRelay _relay = new();
@@ -49,6 +50,7 @@ public sealed class TailscaleConnectionManager : IDisposable
     private TailscaleRoute? _activeRoute;
     private DateTime _lastRouteVerifiedUtc = DateTime.MinValue;
     private DateTime _lastFailureClassificationUtc = DateTime.MinValue;
+    private DateTime _lastSeamlessFailoverUtc = DateTime.MinValue;
     private bool _proxyElevationDeclinedInSession;
     private bool _gatewayReady;
     private bool _started;
@@ -59,6 +61,7 @@ public sealed class TailscaleConnectionManager : IDisposable
     private string _lastOpenedFunnelApprovalUrl = string.Empty;
     private string _lastOpenedHttpsSetupUrl = string.Empty;
     private long _controlplaneFailureSeq;
+    private long _handledTunnelFailureSeq;
     private string _controlplaneFailureRouteKey = string.Empty;
     private string _controlplaneFailureReason = string.Empty;
 
@@ -312,6 +315,7 @@ public sealed class TailscaleConnectionManager : IDisposable
                 "Starting the public HTTPS tunnel…"));
             cancellation.Token.ThrowIfCancellationRequested();
             await _service.StartHostingAsync(_activeRoute ?? TailscaleRoute.Direct, cancellation.Token);
+            _handledTunnelFailureSeq = SnapshotControlplaneFailure().Seq;
             SetStatus(TailscaleConnectionPhase.Connected, BuildConnectedStatusText());
             ScheduleMonitor(OnlineLocalHealthInterval);
         }
@@ -466,8 +470,15 @@ public sealed class TailscaleConnectionManager : IDisposable
     private async Task RunConnectionFlowAsync(
         bool allowElevation,
         CancellationToken cancellationToken,
-        bool? prelaunchedClientAlreadyRunning = null)
+        bool? prelaunchedClientAlreadyRunning = null,
+        Func<bool>? shouldPublishTransientStatus = null)
     {
+        void SetTransientStatus(TailscaleConnectionPhase phase, string message)
+        {
+            if (shouldPublishTransientStatus == null || shouldPublishTransientStatus())
+                SetStatus(phase, message);
+        }
+
         lock (_sync)
         {
             _lastOpenedFunnelApprovalUrl = string.Empty;
@@ -482,7 +493,7 @@ public sealed class TailscaleConnectionManager : IDisposable
         }
         else
         {
-            SetStatus(TailscaleConnectionPhase.Connecting, I18n.Tr(
+            SetTransientStatus(TailscaleConnectionPhase.Connecting, I18n.Tr(
                 "ЗАПУСК · Проверяю клиент Tailscale в системном трее…",
                 "STARTING · Checking the Tailscale system-tray client…"));
             clientAlreadyRunning = await _service.LaunchClientAsync(cancellationToken);
@@ -527,9 +538,9 @@ public sealed class TailscaleConnectionManager : IDisposable
 
                 var routeLabel = (_activeRoute ?? TailscaleRoute.Direct).DisplayName;
                 var currentRouteKey = (_activeRoute ?? TailscaleRoute.Direct).Key;
-                SetStatus(TailscaleConnectionPhase.Connecting, I18n.Tr(
-                    $"ПОДКЛЮЧЕНИЕ · Вывожу Tailscale в сеть ({routeLabel})…",
-                    $"CONNECTING · Bringing Tailscale online ({routeLabel})…"));
+                SetTransientStatus(TailscaleConnectionPhase.Reconnecting, I18n.Tr(
+                    $"ПЕРЕПОДКЛЮЧЕНИЕ · Вывожу Tailscale в сеть ({routeLabel})…",
+                    $"RECONNECTING · Bringing Tailscale online ({routeLabel})…"));
 
                 if (ErrorLog.Enabled && (firstOfflinePoll || !string.Equals(msg, lastLoggedDetail, StringComparison.Ordinal) || !string.Equals(currentRouteKey, lastLoggedRouteKey, StringComparison.Ordinal)))
                 {
@@ -574,13 +585,13 @@ public sealed class TailscaleConnectionManager : IDisposable
                 else if (_activeRoute != null)
                 {
                     // Data-driven failover: only demote the active route on an observed failure signal
-                    // (Relay controlplane tunnel failure, new daemon transport error, or full TCP retransmit watchdog).
+                    // (Relay controlplane/DERP tunnel failure, new daemon transport error, or full TCP retransmit watchdog).
                     string? failoverReason = null;
                     var cpFail = SnapshotControlplaneFailure();
                     if (cpFail.Seq > failureSeqAtRouteStart &&
                         string.Equals(cpFail.RouteKey, _activeRoute.Key, StringComparison.OrdinalIgnoreCase))
                     {
-                        failoverReason = "relay_controlplane_failed: " + cpFail.Reason;
+                        failoverReason = "relay_tunnel_failed: " + cpFail.Reason;
                     }
                     else if (!string.Equals(msg, baselineHealthMsg, StringComparison.Ordinal) &&
                              LooksLikeDaemonTransportError(msg))
@@ -687,7 +698,7 @@ public sealed class TailscaleConnectionManager : IDisposable
             else if (details.StartsWith("DEVICE_STATE_PENDING|", StringComparison.Ordinal))
             {
                 if (pendingSince == DateTime.MinValue) pendingSince = DateTime.UtcNow;
-                SetStatus(TailscaleConnectionPhase.Connecting, I18n.Tr(
+                SetTransientStatus(TailscaleConnectionPhase.Connecting, I18n.Tr(
                     "ОЖИДАНИЕ · Служба Tailscale инициализируется…",
                     "WAITING · Tailscale daemon is initializing…"));
                 if (DateTime.UtcNow - pendingSince >= TimeSpan.FromSeconds(35))
@@ -832,11 +843,85 @@ public sealed class TailscaleConnectionManager : IDisposable
         _ = ReconcileAsync(_lifetimeCancellation.Token);
     }
 
+    private static CancellationTokenSource StartUiReconnectingGraceTimer(
+        Action onGraceElapsed,
+        TimeSpan gracePeriod,
+        CancellationToken cancellationToken)
+    {
+        var graceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = graceCts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (gracePeriod > TimeSpan.Zero)
+                    await Task.Delay(gracePeriod, token).ConfigureAwait(false);
+                if (!token.IsCancellationRequested)
+                    onGraceElapsed();
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, CancellationToken.None);
+        return graceCts;
+    }
+
+    private async Task<(bool Switched, bool Healthy)> TrySeamlessRouteSwitchAsync(
+        TailscaleRoute failedRoute,
+        string failureReason,
+        CancellationToken cancellationToken)
+    {
+        if (ErrorLog.Enabled)
+            ErrorLog.LogConnection($"[Tailscale][Failover] Critical tunnel failure on {failedRoute} ({failureReason}); probing alternative routes without stopping Funnel…");
+
+        var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { failedRoute.Key };
+        var altProbe = await TailscaleNetworkProbe
+            .RaceBestRouteAsync(preferredRoute: null, classifyOnFailure: false, cancellationToken, excluded)
+            .ConfigureAwait(false);
+
+        if (altProbe.Success && altProbe.WinningRoute != null)
+        {
+            var winner = altProbe.WinningRoute;
+            var serviceUsesRelay = TailscaleService.IsServiceProxyConfiguredForRelay();
+            var serviceMlkemDisabled = TailscaleService.IsServiceMlkemDisabled();
+            var needsServiceSetup =
+                (winner.Kind != TailscaleRouteKind.Direct && !serviceUsesRelay) ||
+                (winner.IsDpiSafeDirect && !serviceMlkemDisabled);
+
+            if (!needsServiceSetup)
+            {
+                _activeRoute = winner;
+                _lastRouteVerifiedUtc = DateTime.UtcNow;
+                if (serviceUsesRelay || winner.Kind != TailscaleRouteKind.Direct)
+                {
+                    _relay.EnsureStarted(retryTimeoutMs: 1500);
+                    _relay.SetRoute(winner, abortExistingTunnels: true);
+                }
+
+                ErrorLog.LogConnection($"[Tailscale][Failover] Switched route on the fly: {failedRoute} -> {winner} (reason={failureReason}, latency={altProbe.LatencyMs}ms, Funnel kept alive).");
+
+                // Give tailscaled a brief window to finish reconnecting over the new route before falling back to full reconcile.
+                await Task.Delay(TimeSpan.FromMilliseconds(1000), cancellationToken).ConfigureAwait(false);
+                var postSwitchHealth = await _service.CheckRealOnlineHealthAsync(cancellationToken).ConfigureAwait(false);
+                if (postSwitchHealth.Healthy)
+                    return (true, true);
+
+                await Task.Delay(TimeSpan.FromMilliseconds(1200), cancellationToken).ConfigureAwait(false);
+                postSwitchHealth = await _service.CheckRealOnlineHealthAsync(cancellationToken).ConfigureAwait(false);
+                return (true, postSwitchHealth.Healthy);
+            }
+        }
+
+        // Do not spend an extra 3s re-probing the failed route here: the caller immediately checks local
+        // daemon health (~80ms) and, if offline, runs a single full-candidate race.
+        return (false, false);
+    }
+
     /// <summary>
     /// Single-flight background loop:
-    /// - While Online: performs ONLY a lightweight local daemon/funnel check (no external probes).
-    /// - When disconnected unexpectedly (user did NOT click Disconnect): immediately reflects offline/reconnecting
-    ///   state in UI and runs full route-race + recovery every 10 seconds until back online.
+    /// - While Online: performs lightweight local daemon/funnel checks and handles live Smart-Relay
+    ///   controlplane/DERP failure signals by switching routes on the fly without tearing down Funnel.
+    /// - Uses a 5-second UI grace window before shifting out of Connected into Reconnecting so brief
+    ///   route failovers stay invisible and active client requests are not aborted by Funnel shutdown.
     /// </summary>
     private async Task ReconcileAsync(CancellationToken cancellationToken)
     {
@@ -854,25 +939,92 @@ public sealed class TailscaleConnectionManager : IDisposable
         }
 
         var nextDelay = RecoveryCheckInterval;
+        CancellationTokenSource? graceCts = null;
+        var recoveryUiDone = 0;
+        var disconnectDetectedUtc = DateTime.MinValue;
+        var startedFromConnected = Phase == TailscaleConnectionPhase.Connected;
+        var alreadySwitchedRoute = false;
+        var seamlessAltProbeFailed = false;
+        TailscaleRoute? failedRouteToAvoidFirst = null;
+
+        void EnsureDisconnectGraceStarted()
+        {
+            if (!startedFromConnected || disconnectDetectedUtc != DateTime.MinValue) return;
+            disconnectDetectedUtc = DateTime.UtcNow;
+            graceCts = StartUiReconnectingGraceTimer(
+                () =>
+                {
+                    if (Volatile.Read(ref recoveryUiDone) != 0 || _disposed || _shutdownStarted) return;
+                    SetStatus(TailscaleConnectionPhase.Reconnecting, I18n.Tr(
+                        "ПЕРЕПОДКЛЮЧЕНИЕ · Переключаю маршрут к Tailscale…",
+                        "RECONNECTING · Switching Tailscale route…"));
+                },
+                UiDisconnectGracePeriod,
+                cancellationToken);
+        }
+
+        void CancelDisconnectGrace()
+        {
+            Interlocked.Exchange(ref recoveryUiDone, 1);
+            try { graceCts?.Cancel(); } catch { }
+        }
+
+        bool ShouldPublishTransientStatus() =>
+            disconnectDetectedUtc == DateTime.MinValue ||
+            (DateTime.UtcNow - disconnectDetectedUtc >= UiDisconnectGracePeriod);
+
         try
         {
             if (cancellationToken.IsCancellationRequested || _disposed || _shutdownStarted ||
                 !_settings.TailscaleFunnelEnabled || !_gatewayReady)
                 return;
 
-            // 1. Lightweight local check first (0 external traffic while genuinely Online).
+            // 1. Live failover & lightweight local health check while published.
             if (_service.IsPublished)
             {
+                var activeRouteSnapshot = _activeRoute ?? (_relay.IsRunning ? _relay.CurrentRoute : TailscaleRoute.Direct);
+                var pendingFailure = SnapshotControlplaneFailure();
+                var hasNewRouteFailure = pendingFailure.Seq > _handledTunnelFailureSeq &&
+                    string.Equals(pendingFailure.RouteKey, activeRouteSnapshot.Key, StringComparison.OrdinalIgnoreCase) &&
+                    (DateTime.UtcNow - _lastSeamlessFailoverUtc >= TimeSpan.FromSeconds(12));
+
+                if (hasNewRouteFailure)
+                {
+                    _handledTunnelFailureSeq = pendingFailure.Seq;
+                    _lastSeamlessFailoverUtc = DateTime.UtcNow;
+                    _lastRouteVerifiedUtc = DateTime.MinValue;
+                    EnsureDisconnectGraceStarted();
+
+                    var seamless = await TrySeamlessRouteSwitchAsync(activeRouteSnapshot, pendingFailure.Reason, cancellationToken).ConfigureAwait(false);
+                    if (seamless.Healthy)
+                    {
+                        CancelDisconnectGrace();
+                        _handledTunnelFailureSeq = SnapshotControlplaneFailure().Seq;
+                        SetStatus(TailscaleConnectionPhase.Connected, BuildConnectedStatusText());
+                        nextDelay = OnlineLocalHealthInterval;
+                        return;
+                    }
+
+                    alreadySwitchedRoute = seamless.Switched;
+                    if (!alreadySwitchedRoute)
+                    {
+                        seamlessAltProbeFailed = true;
+                        failedRouteToAvoidFirst = activeRouteSnapshot;
+                    }
+                }
+
                 var health = await _service.CheckRealOnlineHealthAsync(cancellationToken).ConfigureAwait(false);
                 if (health.Healthy)
                 {
+                    CancelDisconnectGrace();
                     SetStatus(TailscaleConnectionPhase.Connected, BuildConnectedStatusText());
                     nextDelay = OnlineLocalHealthInterval;
                     return;
                 }
 
                 // 2-strike confirmation: ignore brief 1s stream recycles (e.g. VPN proxy idle reconnect)
-                // unless the foreground Funnel process itself exited.
+                // unless the foreground Funnel process itself exited or we already detected a relay failure.
+                EnsureDisconnectGraceStarted();
                 if (ErrorLog.Enabled)
                 {
                     var h1 = health.LiveStatus.Health.Count > 0 ? string.Join("; ", health.LiveStatus.Health) : "none";
@@ -880,12 +1032,13 @@ public sealed class TailscaleConnectionManager : IDisposable
                         $"[Tailscale][Health] Strike 1 failed: reason={health.Reason}, state={health.LiveStatus.BackendState}, " +
                         $"online={health.LiveStatus.SelfOnline}, health=[{h1}]");
                 }
-                if (!string.Equals(health.Reason, "funnel_process_stopped", StringComparison.Ordinal))
+                if (!hasNewRouteFailure && !string.Equals(health.Reason, "funnel_process_stopped", StringComparison.Ordinal))
                 {
-                    await Task.Delay(TimeSpan.FromMilliseconds(2500), cancellationToken).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromMilliseconds(1500), cancellationToken).ConfigureAwait(false);
                     health = await _service.CheckRealOnlineHealthAsync(cancellationToken).ConfigureAwait(false);
                     if (health.Healthy)
                     {
+                        CancelDisconnectGrace();
                         if (ErrorLog.Enabled)
                             ErrorLog.LogConnection("[Tailscale][Health] Strike 2 recovered.");
                         SetStatus(TailscaleConnectionPhase.Connected, BuildConnectedStatusText());
@@ -894,28 +1047,61 @@ public sealed class TailscaleConnectionManager : IDisposable
                     }
                 }
 
-                // Confirmed real disconnect! Drop the "Connected" state in UI and start 10s recovery cycle.
-                _service.MarkOffline(health.Reason);
                 var confirmedHealth = health.LiveStatus.Health.Count > 0
                     ? " | health=[" + string.Join("; ", health.LiveStatus.Health) + "]"
                     : string.Empty;
-                ErrorLog.LogConnection($"[Tailscale] Real disconnect confirmed ({health.Reason}, state={health.LiveStatus.BackendState}, online={health.LiveStatus.SelfOnline}{confirmedHealth}). Starting 10s recovery cycle.");
-                SetStatus(TailscaleConnectionPhase.Reconnecting, I18n.Tr(
-                    "ПЕРЕПОДКЛЮЧЕНИЕ · Соединение потеряно, проверяю сеть и маршруты…",
-                    "RECONNECTING · Connection lost, probing network routes…"));
-                if (_service.IsHosting)
-                    await _service.StopHostingAsync().ConfigureAwait(false);
+                ErrorLog.LogConnection($"[Tailscale] Disconnect confirmed ({health.Reason}, state={health.LiveStatus.BackendState}, online={health.LiveStatus.SelfOnline}{confirmedHealth}). Switching route while preserving Funnel if active.");
+
+                if (!alreadySwitchedRoute && failedRouteToAvoidFirst == null)
+                    failedRouteToAvoidFirst = activeRouteSnapshot;
+
+                // Only stop Funnel if the Funnel process itself died or lost its /mcp route;
+                // otherwise keep Funnel alive while Smart-Relay switches to a working route.
+                var funnelItselfBroken =
+                    string.Equals(health.Reason, "funnel_process_stopped", StringComparison.Ordinal) ||
+                    string.Equals(health.Reason, "funnel_route_missing", StringComparison.Ordinal);
+                if (funnelItselfBroken)
+                {
+                    _service.MarkOffline(health.Reason);
+                    if (_service.IsHosting)
+                        await _service.StopHostingAsync().ConfigureAwait(false);
+                }
             }
 
-            // 2. Full recovery attempt (route race Direct vs Proxy -> Smart-Relay -> Daemon online -> Funnel + DNS).
-            SetStatus(TailscaleConnectionPhase.Reconnecting, I18n.Tr(
-                "ПЕРЕПОДКЛЮЧЕНИЕ · Проверяю доступность Tailscale (Direct / Proxy)…",
-                "RECONNECTING · Probing Tailscale reachability (Direct / Proxy)…"));
+            // 2. Soft recovery attempt (try alternative routes first -> fallback to all routes -> Daemon online -> reuse or start Funnel).
+            if (ShouldPublishTransientStatus())
+            {
+                SetStatus(TailscaleConnectionPhase.Reconnecting, I18n.Tr(
+                    "ПЕРЕПОДКЛЮЧЕНИЕ · Переключаю маршрут к Tailscale…",
+                    "RECONNECTING · Switching Tailscale route…"));
+            }
 
-            var routeTask = EnsureRouteAndRelayReadyAsync(
-                allowElevation: !_proxyElevationDeclinedInSession,
-                forceClassify: false,
-                cancellationToken);
+            Task<TailscaleRouteProbeResult> routeTask;
+            if (alreadySwitchedRoute && _activeRoute != null)
+            {
+                routeTask = Task.FromResult(new TailscaleRouteProbeResult
+                {
+                    Success = true,
+                    WinningRoute = _activeRoute
+                });
+            }
+            else if (failedRouteToAvoidFirst != null && !seamlessAltProbeFailed)
+            {
+                routeTask = EnsureAlternativeOrAnyRouteReadyAsync(
+                    failedRouteToAvoidFirst,
+                    allowElevation: !_proxyElevationDeclinedInSession,
+                    cancellationToken);
+            }
+            else
+            {
+                // Either no specific route failed, or TrySeamlessRouteSwitchAsync just proved all alternatives failed:
+                // run one combined race across ALL candidates (including the previous route if it recovered).
+                routeTask = EnsureRouteAndRelayReadyAsync(
+                    allowElevation: !_proxyElevationDeclinedInSession,
+                    forceClassify: false,
+                    cancellationToken);
+            }
+
             var clientTask = _service.LaunchClientAsync(cancellationToken);
             await Task.WhenAll(routeTask, clientTask).ConfigureAwait(false);
 
@@ -925,18 +1111,39 @@ public sealed class TailscaleConnectionManager : IDisposable
             await RunConnectionFlowAsync(
                 allowElevation: !_proxyElevationDeclinedInSession,
                 recoveryCts.Token,
-                prelaunchedClientAlreadyRunning: clientTask.Result).ConfigureAwait(false);
+                prelaunchedClientAlreadyRunning: clientTask.Result,
+                shouldPublishTransientStatus: ShouldPublishTransientStatus).ConfigureAwait(false);
 
-            SetStatus(TailscaleConnectionPhase.Reconnecting, I18n.Tr(
-                "ПЕРЕПОДКЛЮЧЕНИЕ · Поднимаю публичный HTTPS-туннель…",
-                "RECONNECTING · Starting public HTTPS tunnel…"));
             var route = _activeRoute ?? TailscaleRoute.Direct;
-            await _service.StartHostingAsync(route, recoveryCts.Token).ConfigureAwait(false);
+            var reusedFunnel = false;
+            if (_service.IsHosting)
+            {
+                var postHealth = await _service.CheckRealOnlineHealthAsync(recoveryCts.Token).ConfigureAwait(false);
+                if (postHealth.Healthy)
+                    reusedFunnel = true;
+            }
 
+            if (!reusedFunnel)
+            {
+                if (ShouldPublishTransientStatus())
+                {
+                    SetStatus(TailscaleConnectionPhase.Reconnecting, I18n.Tr(
+                        "ПЕРЕПОДКЛЮЧЕНИЕ · Поднимаю публичный HTTPS-туннель…",
+                        "RECONNECTING · Starting public HTTPS tunnel…"));
+                }
+                await _service.StartHostingAsync(route, recoveryCts.Token).ConfigureAwait(false);
+            }
+
+            CancelDisconnectGrace();
+            _handledTunnelFailureSeq = SnapshotControlplaneFailure().Seq;
             SetStatus(TailscaleConnectionPhase.Connected, BuildConnectedStatusText());
             ErrorLog.LogConnection(I18n.Tr(
-                $"Tailscale Funnel восстановлен ({route.DisplayName}): {_service.PublicUrl}",
-                $"Tailscale Funnel recovered ({route.DisplayName}): {_service.PublicUrl}"));
+                reusedFunnel
+                    ? $"Маршрут Tailscale переключён без остановки Funnel ({route.DisplayName}): {_service.PublicUrl}"
+                    : $"Tailscale Funnel восстановлен ({route.DisplayName}): {_service.PublicUrl}",
+                reusedFunnel
+                    ? $"Tailscale route switched seamlessly without stopping Funnel ({route.DisplayName}): {_service.PublicUrl}"
+                    : $"Tailscale Funnel recovered ({route.DisplayName}): {_service.PublicUrl}"));
             nextDelay = OnlineLocalHealthInterval;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -945,37 +1152,71 @@ public sealed class TailscaleConnectionManager : IDisposable
         }
         catch (OperationCanceledException)
         {
+            CancelDisconnectGrace();
             var timeoutMsg = I18n.Tr(
-                "Превышено время ожидания ответа от Tailscale. Повтор через 10 сек…",
-                "Timed out waiting for Tailscale to come online. Retrying in 10s…");
+                "Переподключение к Tailscale заняло слишком много времени. Повтор через 10 сек…",
+                "Timed out waiting for Tailscale to reconnect. Retrying in 10s…");
             ErrorLog.WriteMessage("TailscaleConnectionManager.Reconcile",
                 $"Recovery attempt timed out (40s). ActiveRoute={_activeRoute?.DisplayName ?? "none"}.");
             _service.MarkOffline(timeoutMsg);
             if (!_shutdownStarted && !_disposed && _settings.TailscaleFunnelEnabled)
             {
-                SetStatus(TailscaleConnectionPhase.Offline,
-                    I18n.Tr("ОФЛАЙН · ", "OFFLINE · ") + timeoutMsg);
+                SetStatus(TailscaleConnectionPhase.Reconnecting,
+                    I18n.Tr("ПЕРЕПОДКЛЮЧЕНИЕ · ", "RECONNECTING · ") + timeoutMsg);
             }
             nextDelay = RecoveryCheckInterval;
         }
         catch (Exception exception)
         {
+            CancelDisconnectGrace();
             ErrorLog.Write("TailscaleConnectionManager.Reconcile", exception);
             _service.MarkOffline(exception.Message);
             if (!_shutdownStarted && !_disposed && _settings.TailscaleFunnelEnabled)
             {
-                SetStatus(TailscaleConnectionPhase.Offline,
-                    I18n.Tr("ОФЛАЙН · ", "OFFLINE · ") + exception.Message);
+                SetStatus(TailscaleConnectionPhase.Reconnecting,
+                    I18n.Tr("ПЕРЕПОДКЛЮЧЕНИЕ · ", "RECONNECTING · ") + exception.Message);
             }
             nextDelay = RecoveryCheckInterval;
         }
         finally
         {
+            CancelDisconnectGrace();
+            try { graceCts?.Dispose(); } catch { }
             _operationGate.Release();
             Interlocked.Exchange(ref _monitorRunning, 0);
             if (!_shutdownStarted && !_disposed && _settings.TailscaleFunnelEnabled && _gatewayReady && IsInitialSetupComplete)
                 ScheduleMonitor(nextDelay);
             RaiseStatusChanged();
+        }
+    }
+
+    private async Task<TailscaleRouteProbeResult> EnsureAlternativeOrAnyRouteReadyAsync(
+        TailscaleRoute failedRoute,
+        bool allowElevation,
+        CancellationToken cancellationToken)
+    {
+        var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { failedRoute.Key };
+        try
+        {
+            return await EnsureRouteAndRelayReadyAsync(
+                allowElevation,
+                forceClassify: false,
+                cancellationToken,
+                excluded).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // No alternative route succeeded: fall back to testing all routes (including the previous one in case it recovered).
+            _lastRouteVerifiedUtc = DateTime.MinValue;
+            return await EnsureRouteAndRelayReadyAsync(
+                allowElevation,
+                forceClassify: false,
+                cancellationToken,
+                excludedRouteKeys: null).ConfigureAwait(false);
         }
     }
 
@@ -1028,13 +1269,13 @@ public sealed class TailscaleConnectionManager : IDisposable
         {
             _controlplaneFailureSeq++;
             _controlplaneFailureRouteKey = e.Route.Key;
-            _controlplaneFailureReason = e.Reason;
+            _controlplaneFailureReason = (e.IsDerp ? "derp:" : "cp:") + e.Reason;
         }
 
         if (Phase == TailscaleConnectionPhase.Connected &&
             _settings.TailscaleFunnelEnabled && _gatewayReady && IsInitialSetupComplete)
         {
-            ScheduleMonitor(TimeSpan.FromMilliseconds(800));
+            ScheduleMonitor(TimeSpan.FromMilliseconds(350));
         }
     }
 
@@ -1058,11 +1299,18 @@ public sealed class TailscaleConnectionManager : IDisposable
     private void Relay_RouteFailureDetected(object? sender, string reason)
     {
         if (_disposed || _shutdownStarted) return;
+        lock (_sync)
+        {
+            _controlplaneFailureSeq++;
+            _controlplaneFailureRouteKey = (_activeRoute ?? _relay.CurrentRoute).Key;
+            _controlplaneFailureReason = "connect_failures:" + reason;
+        }
+
         // Only accelerate recovery when dropping out of Connected;
         // while already offline/reconnecting, let the strict 10-second timer govern retries.
         if (Phase != TailscaleConnectionPhase.Connected) return;
         if (_settings.TailscaleFunnelEnabled && _gatewayReady && IsInitialSetupComplete)
-            ScheduleMonitor(TimeSpan.FromMilliseconds(800));
+            ScheduleMonitor(TimeSpan.FromMilliseconds(350));
     }
 
     private async Task StopForGatewayUnavailableAsync()
@@ -1157,7 +1405,8 @@ public sealed class TailscaleConnectionManager : IDisposable
 
         if (_service.IsPublished)
         {
-            SetStatus(TailscaleConnectionPhase.Connected, BuildConnectedStatusText());
+            if (Volatile.Read(ref _monitorRunning) == 0)
+                SetStatus(TailscaleConnectionPhase.Connected, BuildConnectedStatusText());
         }
         else if (_busy && _phase == TailscaleConnectionPhase.Connecting)
         {

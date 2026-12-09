@@ -101,6 +101,13 @@ public sealed class AppSettings
 
     [DataMember(Order = 28, EmitDefaultValue = false)]
     public CustomMcpServerEntry? UnrealBuildMcpCustom { get; set; }
+
+    /// <summary>Python MCP executes code with the current Windows user's permissions. Off by default.</summary>
+    [DataMember(Order = 29, EmitDefaultValue = false)]
+    public bool? PythonMcpEnabled { get; set; } = false;
+
+    [DataMember(Order = 30, EmitDefaultValue = false)]
+    public CustomMcpServerEntry? PythonMcpCustom { get; set; }
 }
 
 [DataContract]
@@ -356,7 +363,8 @@ public sealed class McpServerStatusSnapshot : INotifyPropertyChanged
         string.Equals(Id, "filesystem", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(Id, "binary", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(Id, "hotplug_control", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(Id, "unreal_build", StringComparison.OrdinalIgnoreCase)
+        string.Equals(Id, "unreal_build", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(Id, "python", StringComparison.OrdinalIgnoreCase)
             ? System.Windows.Visibility.Hidden
             : System.Windows.Visibility.Visible;
 

@@ -839,7 +839,8 @@ public sealed class ServerJsonEditorWindow : Window
             if (string.Equals(candidate.Id, SettingsStore.BuiltInUnrealId, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(candidate.Id, SettingsStore.BuiltInBinaryId, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(candidate.Id, SettingsStore.BuiltInHotplugControlId, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(candidate.Id, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase))
+                string.Equals(candidate.Id, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(candidate.Id, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase))
                 throw new FormatException(I18n.Tr(
                     "Сервер с идентификатором " + candidate.Id + " уже встроен в систему. Отредактируйте существующий сервер или укажите другое имя.",
                     "A server with ID '" + candidate.Id + "' is already built in. Edit the existing server or choose a different name."));

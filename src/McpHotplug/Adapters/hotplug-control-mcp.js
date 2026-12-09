@@ -1,6 +1,7 @@
 'use strict';
 
 const toolPolicy = require('./mcp-tool-policy');
+const { compactTool, nestedToolId } = require('./hotplug-discovery');
 
 const PROTOCOL_VERSION = '2025-06-18';
 const SERVER_INFO = { name: 'Hotplug Control MCP', version: '1.0.0' };
@@ -41,6 +42,7 @@ const TOOLS = [
     description:
       'Enable/disable MCP servers, exact full categories/toolsets, or specific tools to cut token usage or unlock disabled tools. ' +
       'Batch all changes for a task into ONE call instead of toggling piecemeal across turns (saves tool-call limits). ' +
+      'Returns compact signatures for newly available tools already present in the cache. ' +
       'Exact full names required. Cannot disable hotplug_control itself. Changes persist and support Ctrl+Z/Y in UI.',
     inputSchema: {
       type: 'object',
@@ -178,6 +180,43 @@ async function handleListTools(args, deps) {
   return { servers };
 }
 
+function newlyAvailableTools(before, after, affected) {
+  function executableKey(tool) {
+    const source = tool._meta['com.mcphotplug/source'];
+    return encodeURIComponent(source.serverId) + '::' + encodeURIComponent(source.originalName);
+  }
+
+  const hidden = new Map(after.servers.map(server => [server.serverId, server.catalogBranch?.internalTools || []]));
+  const previous = new Map(before.tools.map(tool => [executableKey(tool), tool]));
+  const tools = after.tools.filter(tool => {
+    const source = tool._meta['com.mcphotplug/source'];
+    if (!affected.has(source.serverId) || hidden.get(source.serverId)?.includes(source.originalName)) return false;
+    const old = previous.get(executableKey(tool));
+    if (!old) return true;
+    const oldActions = new Set(toolPolicy.extractSchemaSubActions(old)?.actions ?? []);
+    const newActions = toolPolicy.extractSchemaSubActions(tool)?.actions ?? [];
+    return newActions.some(action => !oldActions.has(action));
+  }).map(tool => compactTool(executableKey(tool), tool.inputSchema, tool.description));
+
+  const oldBranches = new Map(before.servers.map(server => [server.serverId, server.catalogBranch?.nested ?? []]));
+  const nested = [];
+  for (const server of after.servers) {
+    if (!affected.has(server.serverId)) continue;
+    const key = tool => JSON.stringify([tool.category, tool.name]);
+    const old = new Set((oldBranches.get(server.serverId) ?? []).map(key));
+    for (const tool of server.catalogBranch?.nested ?? []) {
+      if (!old.has(key(tool))) nested.push({
+        tool_id: nestedToolId(server.serverId, tool), name: tool.name, description: tool.description
+      });
+    }
+  }
+
+  return {
+    ...(tools.length ? { available_tools: tools } : {}),
+    ...(nested.length ? { available_nested_tools: nested } : {})
+  };
+}
+
 async function handleManageTools(args, deps) {
   const { stateCache, waitForLoadingServers, dispatchControlCommand } = deps;
   const allServers = stateCache.getAllServers();
@@ -294,6 +333,7 @@ async function handleManageTools(args, deps) {
     };
   }
 
+  const before = stateCache.buildCatalog({ details: true });
   const dispatchRes = await dispatchControlCommand({
     serverChanges,
     toolPolicyChanges
@@ -305,9 +345,11 @@ async function handleManageTools(args, deps) {
     warnings.push(...dispatchRes.warnings);
   }
 
-  const freshCatalog = stateCache.buildCatalog();
+  const freshCatalog = stateCache.buildCatalog({ details: true });
+  const affected = new Set([...Object.keys(serverChanges), ...Object.keys(toolPolicyChanges)]);
   return {
     applied: true,
+    ...newlyAvailableTools(before, freshCatalog, affected),
     catalog_revision: freshCatalog.catalog_revision,
     ...(hasServerChanges ? { servers_changed: serverChanges } : {}),
     ...(toolsSummary.length > 0 ? { tools_changed: toolsSummary } : {}),

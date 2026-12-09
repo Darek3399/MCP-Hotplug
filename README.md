@@ -36,7 +36,7 @@
 ## Why MCP Hotplug?
 
 - Connect compatible local STDIO and remote HTTP MCP servers through one gateway. Switch servers, tools and presets during a conversation.
-- Reduce context overhead: the assistant discovers the catalog on demand, and you can disable unused tools.
+- Reduce context overhead: the assistant discovers the catalog on demand, unused tools can be disabled, and structured JSON responses are automatically converted to compact **TOON** (Token-Oriented Object Notation) text.
 - Hotplug monitors connected apps and reconnects when they return online. Interrupted calls may need to be repeated deliberately.
 - **Hotplug Control MCP** lets an assistant manage servers and tools with your permission.
 - **Unreal Build MCP** (introduced in 1.1.0) can close the editor, rebuild a C++ project, relaunch Unreal and check readiness. Build errors or blocking dialogs may require attention.
@@ -75,7 +75,7 @@ If your client uses a JSON configuration file, add:
 
 ## Remote access with Tailscale Funnel
 
-During the initial setup, authorize your device in Tailscale and enable Funnel. After that, Hotplug uses the device's stable name and Funnel URL: you usually do not need to sign in again or obtain a new URL every time Hotplug starts. The address remains available while the device is authorized and running, and Funnel is enabled.
+During the initial setup, authorize your device in Tailscale and enable Funnel. After that, Hotplug uses the device's stable name and Funnel URL: you usually do not need to sign in again or obtain a new URL every time Hotplug starts. The address remains available while the device is authorized and running, and Funnel is enabled. Built-in Smart-Relay automatically switches routes on the fly (direct, system/VPN proxy, or DPI-safe) without stopping Funnel.
 
 Unlike temporary tunnels, this address does not need to be reacquired on every launch. Terms vary by provider; some alternatives offer persistent addresses only on paid plans.
 
@@ -128,6 +128,10 @@ Enable the optional `Hotplug Control MCP` server to let the AI batch-toggle serv
 
 The built-in Unreal Build MCP manages editor shutdown, C++ compilation and relaunch. Its tools include `rebuild_project`, `get_build_status`, `get_build_log` and `unreal_editors` for tracking results and diagnosing failures. Built-in rebuilds for other engines are not implemented yet.
 
+### Independent Python execution
+
+The built-in **Python MCP** is disabled by default and executes code in system Python 3.8+ without Blender or Unreal. It discovers Python via `PATH` and the Windows registry; set the `MCPHOTPLUG_PYTHON` environment variable to an absolute `python.exe` path and restart Hotplug to select an interpreter explicitly. Up to eight independent jobs run concurrently; additional calls return `busy`. Tools: `python_info`, `execute_python`, `get_python_job`. Long jobs return a `job_id`; individual cancellation, timeouts, `stdout`/`stderr` and exit codes are supported. Each job defaults to its own temporary working directory; pass `cwd` for a persistent location. Python runs with Hotplug process permissions, is not restricted by Filesystem MCP roots, and is not a sandbox. Do not enable it through a public unauthenticated tunnel. Explicitly enable the server the first time.
+
 ## How it works
 
 <p>
@@ -141,19 +145,19 @@ The built-in Unreal Build MCP manages editor shutdown, C++ compilation and relau
 
 ## Tools
 
-Hotplug exposes three meta-tools — `all_tools`, `call_tool`, and `call_tools` — for discovering and calling tools from connected servers. This avoids sending every server's tool description to the client at once; the actual effect depends on the client and model.
+Hotplug exposes two tools. At connection time (`tools/list` and `instructions`), the gateway also includes a live summary of enabled and disabled MCP servers.
 
-- **`all_tools`** — returns the latest cached tool catalog snapshot from enabled MCP servers, including `tool_id`, `inputSchema`, per-server status, `catalog_revision`, and a compact name-only `disabled_tools` list.
-- **`call_tool`** — validates arguments against the cached `inputSchema` and routes the call to the target server using `tool_id`, `catalog_revision`, and `arguments`.
-- **`call_tools`** — executes up to 50 calls in a batch, sequentially by default, or in parallel for independent operations.
+- **`all_tools`** shows servers, counts and categories. Select a branch with `path` or `paths`, or search by name or description. Copy a returned `tool_id`. Pass that ID to `all_tools` for the command’s input schema.
+- **`call_tools`** accepts 1–50 items in `calls`. In the default `sequential` mode each item finishes before the next starts (for example, create a file, then read it). Set `stop_on_error: true` to skip the remaining items after a failure. Use `mode: "parallel"` for independent operations such as reading two files. Results are returned in request order. Send a separate request when an argument depends on a previous result.
 
-Call `all_tools` with no arguments. Entirely disabled categories are represented by their names only; disabled leaves in mixed categories are listed by name. Enabled executable tools retain complete schemas. Use Hotplug Control `list_tools` to explicitly inspect a hidden category when needed. Nested tools retain their native inspector/dispatcher.
+Structured JSON responses (the `all_tools` catalog, `call_tools` batch summaries, upstream JSON outputs, tasks, skills, and errors) are automatically converted to compact **TOON** (Token-Oriented Object Notation) text to reduce token usage and payload size, while keeping machine-readable JSON in `structuredContent`. File reads (`read_text_file` / `read_file`), non-text attachments, plain text, and precision-sensitive numbers (such as large 64-bit IDs) retain their original format. Hotplug Control `list_tools` can inspect disabled branches, and `manage_tools` returns signatures for newly available cached tools after applying changes.
 
 ## Security and limitations
 
 - **Third-party MCP servers** run on your computer as your Windows user. Only add commands and servers you trust.
 - **Filesystem and Binary MCP** can read, modify, and delete files in allowed folders. Avoid granting access to the entire drive unless needed.
 - **Hotplug Control MCP** is disabled by default. Enable it only if you want to grant the AI permission to manage your server/tool configurations.
+- **Python MCP** is disabled by default. When enabled, it runs arbitrary Python code with your Windows user permissions outside Filesystem MCP folder restrictions and is not a sandbox. Do not expose it through an unauthenticated public tunnel.
 - **Tailscale Funnel** exposes a public URL. Funnel is not an MCP authentication layer. Do not expose sensitive tools without suitable access controls.
 - **Server secrets** — environment variables and authorization headers — are stored locally. According to the project's current documentation, they are stored in plain text; keep this in mind when handling keys and tokens.
 
@@ -171,8 +175,8 @@ See [SECURITY.md](SECURITY.md) for details.
 - **UI languages:** Russian and English.
 - **MCP transports:** STDIO and HTTP.
 - **Local endpoint:** `http://127.0.0.1:8004/mcp`.
-- **Built-in servers:** Filesystem MCP, Binary MCP, Unreal MCP, Unreal Build MCP, Hotplug Control MCP.
-- **Meta-tools:** `all_tools`, `call_tool`, and `call_tools`.
+- **Built-in servers:** Filesystem MCP, Binary MCP, Unreal MCP, Unreal Build MCP, Hotplug Control MCP, Python MCP.
+- **Meta-tools:** `all_tools` and `call_tools`.
 - **Optional remote access:** Tailscale Funnel.
 - **Child-process management:** Windows Job Objects.
 

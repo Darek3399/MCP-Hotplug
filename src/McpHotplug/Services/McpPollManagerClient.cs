@@ -138,6 +138,26 @@ internal sealed class McpPollManagerClient
                         }
                         if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
 
+                        if (string.Equals(currentEventName, "trace.log", StringComparison.Ordinal))
+                        {
+                            if (ErrorLog.Enabled)
+                            {
+                                var json = line.Substring(5).Trim();
+                                try
+                                {
+                                    using var memory = new MemoryStream(Encoding.UTF8.GetBytes(json));
+                                    var traceSerializer = new DataContractJsonSerializer(typeof(HotplugTraceLogEvent));
+                                    if (traceSerializer.ReadObject(memory) is HotplugTraceLogEvent trace &&
+                                        !string.IsNullOrWhiteSpace(trace.Message))
+                                    {
+                                        ErrorLog.LogConnection(trace.Message!);
+                                    }
+                                }
+                                catch { }
+                            }
+                            continue;
+                        }
+
                         if (string.Equals(currentEventName, "control.command", StringComparison.Ordinal))
                         {
                             if (onControlCommand != null)
@@ -585,6 +605,13 @@ internal sealed class McpPollManagerClient
         request.ReadWriteTimeout = 5000;
         using var response = (HttpWebResponse)await request.GetResponseAsync().ConfigureAwait(false);
     }
+}
+
+[DataContract]
+internal sealed class HotplugTraceLogEvent
+{
+    [DataMember(Name = "message")]
+    public string? Message { get; set; }
 }
 
 [DataContract]

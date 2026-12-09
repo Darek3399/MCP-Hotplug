@@ -131,9 +131,58 @@ const upstreamRequests = new Map();
 const upstreamRequestEpochs = new Map();
 const upstreamSessionEpochs = new Map();
 const lastUpstreamFailureByServer = new Map();
+const localBusyStallsByServer = new Map();
 const toolRouteMap = new Map();
 const managerEventStreams = new Set();
 const pendingControlCommands = new Map();
+
+function emitTrace(message) {
+  if (!message || managerEventStreams.size === 0) return;
+  const clean = safeError(String(message));
+  for (const stream of managerEventStreams) {
+    if (!stream || stream.destroyed || stream.writableEnded) continue;
+    try { sendSseEvent(stream, 'trace.log', { message: clean }); } catch (_) {}
+  }
+}
+
+function describeToolTarget(serverId, toolName, args) {
+  if (!args || typeof args !== 'object') return `${serverId}.${toolName}`;
+  const nestedTool = args.tool_name || args.tool || args.name || args.command;
+  const nestedGroup = args.toolset_name || args.toolset || args.group;
+  if (typeof nestedTool === 'string' && nestedTool.trim()) {
+    const prefix = typeof nestedGroup === 'string' && nestedGroup.trim() ? nestedGroup.trim() + '.' : '';
+    return `${serverId}.${toolName}[${prefix}${nestedTool.trim()}]`;
+  }
+  return `${serverId}.${toolName}`;
+}
+
+function isLocalTcpPortOpen(urlStr, timeoutMs = 600) {
+  return new Promise((resolve) => {
+    let parsed;
+    try { parsed = new URL(String(urlStr || '')); }
+    catch (_) { resolve(false); return; }
+    const host = parsed.hostname;
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
+      resolve(false);
+      return;
+    }
+    const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+    if (!port || port <= 0 || port > 65535) { resolve(false); return; }
+    const sock = new net.Socket();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch (_) {}
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => finish(true));
+    sock.once('timeout', () => finish(false));
+    sock.once('error', () => finish(false));
+    sock.connect(port, host === 'localhost' ? '127.0.0.1' : host.replace(/^\[|\]$/g, ''));
+  });
+}
 
 const stdioToolsCachePath = options.config
   ? path.join(path.dirname(options.config), 'stdio-tools-cache.json')
@@ -1294,6 +1343,10 @@ function invalidateUpstreamSession(
   upstreamTransportModes.delete(key);
   upstreamLegacyVersions.delete(key);
 
+  if (sessionId || mode) {
+    emitTrace(`[Router][Session] Invalidated ${key} (mode=${mode || 'none'}, hadSession=${Boolean(sessionId)}): ${reason}`);
+  }
+
   if (legacySseConnections.has(key))
     closeLegacySseConnection(key, reason);
 
@@ -1314,6 +1367,7 @@ async function ensureUpstreamInitialized(upstream, isCurrent = () => true) {
     return existing.promise;
 
   const initialization = (async () => {
+    const initStarted = Date.now();
     let triedModern = false;
     // The bundled stdio-to-HTTP bridge stays on its proven handshake path.
     // Native HTTP upstreams negotiate modern support without a legacy session.
@@ -1321,13 +1375,14 @@ async function ensureUpstreamInitialized(upstream, isCurrent = () => true) {
       triedModern = true;
       const probe = await sendStreamableHttpRpc(upstream, {
         jsonrpc: '2.0', id: ++nextUpstreamRpcId, method: 'server/discover', params: {}
-      }, upstream.scope === 'local' ? 3500 : 10000, true);
+      }, upstream.scope === 'local' ? 4000 : 10000, true);
       if (!isCurrent() || !isUpstreamSessionEpochCurrent(key, expectedSessionEpoch))
         return { ok: false, error: 'MCP discovery was superseded by a configuration change.' };
       const negotiated = protocol.classifyDiscovery(probe);
       if (negotiated.mode === 'modern') {
         upstreamTransportModes.set(key, 'streamable-http-modern');
         upstreamInitialized.add(key);
+        emitTrace(`[Router][Init] ${key} mode=streamable-http-modern ok=true (${Date.now() - initStarted}ms)`);
         return { ok: true };
       }
       if (negotiated.mode === 'error')
@@ -1343,13 +1398,14 @@ async function ensureUpstreamInitialized(upstream, isCurrent = () => true) {
         clientInfo: { name: 'MCP Hotplug Router', version: '0.9.1' }
       }
     };
-    const initTimeoutMs = upstream.scope === 'local' ? 3500 : 20000;
+    const initTimeoutMs = upstream.scope === 'local' ? 5000 : 20000;
     const res = await sendUpstreamRpc(upstream, initReq, initTimeoutMs);
     if (!isCurrent()) return { ok: false, error: 'MCP verification was superseded by a configuration change.' };
     if (!isUpstreamSessionEpochCurrent(key, expectedSessionEpoch))
       return { ok: false, error: 'MCP initialization was superseded by a session recovery.' };
     if (!res.ok || !res.data || res.data.error || !res.data.result) {
-      upstreamModernUnsupported.delete(key);
+      if (Number(res.status) > 0) upstreamModernUnsupported.delete(key);
+      emitTrace(`[Router][Init] ${key} ok=false status=${Number(res.status) || 0} err=${res.error || 'init_failed'} (${Date.now() - initStarted}ms)`);
       return {
         ok: false,
         status: Number(res.status) || 0,
@@ -1378,6 +1434,7 @@ async function ensureUpstreamInitialized(upstream, isCurrent = () => true) {
     if (!isUpstreamSessionEpochCurrent(key, expectedSessionEpoch))
       return { ok: false, error: 'MCP initialization was superseded by a session recovery.' };
     upstreamInitialized.add(key);
+    emitTrace(`[Router][Init] ${key} mode=${upstreamTransportModes.get(key) || 'streamable-http'} proto=${negotiatedVersion} ok=true (${Date.now() - initStarted}ms)`);
     return { ok: true };
   })();
 
@@ -1431,13 +1488,19 @@ async function callUpstreamWithAutoInit(
   let res = await sendUpstreamRpc(upstream, rpcPayload, timeoutMs, extraHeaders);
   if (!isCurrent()) return { ok: false, status: 0, error: 'MCP request was superseded by a configuration change.' };
 
-  const isToolCallTimeout = isToolCall &&
-    !res.ok && /stalled|timed out/i.test(String(res.error || ''));
+  const isTransportTimeout = !res.ok && Number(res.status) === 0 &&
+    /stalled|timed out/i.test(String(res.error || ''));
+  const isLocalHttpStall = isTransportTimeout &&
+    upstream.scope === 'local' && upstream.transport !== 'stdio';
+  const isToolCallTimeout = isToolCall && isTransportTimeout;
   const sessionRejected = isSessionRejectedResponse(res);
   const shouldRetry = protocol.canRetry(rpcPayload.method) &&
     (sessionRejected || !res.ok || (res.data && res.data.error));
 
-  if (shouldRetry && !isToolCallTimeout) {
+  // Do NOT tear down a live local HTTP session (and send HTTP DELETE) on a simple
+  // socket stall/timeout: busy single-threaded hosts like Unreal Editor would
+  // cancel in-flight tool calls on that session.
+  if (shouldRetry && !isToolCallTimeout && !isLocalHttpStall) {
     invalidateUpstreamSession(
       upstream,
       'Upstream session expired or became unavailable; re-initializing session.',
@@ -1455,7 +1518,7 @@ async function callUpstreamWithAutoInit(
     if (!isCurrent()) return { ok: false, status: 0, error: 'MCP request was superseded by a configuration change.' };
   }
 
-  if (isSessionRejectedResponse(res) || (!res.ok && Number(res.status) === 0 && !isToolCallTimeout)) {
+  if (isSessionRejectedResponse(res) || (!res.ok && Number(res.status) === 0 && !isToolCallTimeout && !isLocalHttpStall)) {
     invalidateUpstreamSession(
       upstream,
       'Upstream transport became unavailable.',
@@ -1576,7 +1639,7 @@ async function verifyUpstreamForWorker(upstream) {
   let cursor = null;
   let serverInfo = null;
   let pageCount = 0;
-  const pollTimeoutMs = upstream.transport === 'stdio' ? 30000 : (upstream.scope === 'local' ? 3500 : 30000);
+  const pollTimeoutMs = upstream.transport === 'stdio' ? 30000 : (upstream.scope === 'local' ? 5000 : 30000);
   let measuredRpcMs = 0;
 
   if (Array.isArray(cachedStdioTools) && cachedStdioTools.length > 0) {
@@ -1596,10 +1659,42 @@ async function verifyUpstreamForWorker(upstream) {
         null,
         isCurrent
       );
-      measuredRpcMs += (Date.now() - callStarted);
+      const stepMs = Date.now() - callStarted;
+      measuredRpcMs += stepMs;
       if (!isCurrent()) throw new Error('MCP verification was superseded by a configuration change.');
       const result = response && response.data && response.data.result;
       if (!response.ok || !result || !Array.isArray(result.tools)) {
+        const isLocalHttpStall = upstream.scope === 'local' &&
+          upstream.transport !== 'stdio' &&
+          !response.ok &&
+          Number(response.status) === 0 &&
+          /stalled|timed out/i.test(String(response.error || ''));
+        if (isLocalHttpStall) {
+          const existingState = stateCache.getInternalServer(upstream.id);
+          const hasLiveOnlineCache = existingState &&
+            existingState.health === 'online' &&
+            Array.isArray(existingState.tools) &&
+            existingState.tools.length > 0;
+          const portOpen = await isLocalTcpPortOpen(upstream.url, 600);
+          if (!portOpen) {
+            emitTrace(`[Poll][Down] ${upstream.id} tools/list stalled (${stepMs}ms) and TCP port is CLOSED -> marking Offline`);
+            localBusyStallsByServer.delete(String(upstream.id));
+            invalidateUpstreamSession(upstream, 'Local upstream TCP port is closed.');
+          } else if (hasLiveOnlineCache) {
+            const stalls = (localBusyStallsByServer.get(String(upstream.id)) || 0) + 1;
+            localBusyStallsByServer.set(String(upstream.id), stalls);
+            if (stalls <= 2) {
+              emitTrace(`[Poll][BusyStall] ${upstream.id} tools/list stalled (${stepMs}ms), TCP port open -> keeping Online (stall ${stalls}/2)`);
+              return {
+                tools: existingState.tools,
+                serverInfo: existingState.serverInfo,
+                measuredResponseTimeMs: existingState.responseTimeMs,
+                protocolMode: existingState.protocolMode || upstreamTransportModes.get(String(upstream.id)) || 'auto'
+              };
+            }
+            emitTrace(`[Poll][Frozen] ${upstream.id} tools/list stalled ${stalls}x in a row (${stepMs}ms) despite open TCP port -> marking Offline`);
+          }
+        }
         const errText = formatUpstreamRpcFailure('tools/list', response, upstream);
         if (/superseded by a configuration change/i.test(errText)) throw new Error(errText);
         logUpstreamFailure('tools/list', upstream, response);
@@ -1608,6 +1703,11 @@ async function verifyUpstreamForWorker(upstream) {
 
       if (response.retriedLatencyMs && Number.isFinite(response.retriedLatencyMs)) {
         measuredRpcMs = response.retriedLatencyMs;
+      }
+
+      const slowThresholdMs = upstream.scope === 'local' ? 750 : 3000;
+      if (stepMs >= slowThresholdMs) {
+        emitTrace(`[Poll][Slow] ${upstream.id} tools/list responded in ${stepMs}ms`);
       }
 
       if (upstreamTransportModes.get(String(upstream.id)) === 'streamable-http-modern') {
@@ -1764,6 +1864,7 @@ async function verifyUpstreamForWorker(upstream) {
         throw err;
       }
       revalidateStdioServerInBackground(upstream, isCurrent);
+      localBusyStallsByServer.delete(String(upstream.id));
       clearUpstreamFailure(upstream.id);
       return {
         tools: cachedStdioTools,
@@ -1828,6 +1929,9 @@ async function verifyUpstreamForWorker(upstream) {
   if (Array.isArray(cachedStdioTools) && cachedStdioTools.length > 0) {
     revalidateStdioServerInBackground(upstream, isCurrent);
   }
+  if (localBusyStallsByServer.delete(String(upstream.id))) {
+    emitTrace(`[Poll][Recovered] ${upstream.id} tools/list responded normally (${measuredRpcMs}ms)`);
+  }
   clearUpstreamFailure(upstream.id);
   return {
     tools,
@@ -1839,11 +1943,16 @@ async function verifyUpstreamForWorker(upstream) {
 
 async function invokeWorkerTool(upstream, toolName, args, extraHeaders) {
   const key = String(upstream.id);
+  const targetLabel = describeToolTarget(key, toolName, args);
+  const callStarted = Date.now();
+  emitTrace(`[Router] CALL -> ${targetLabel}`);
+
   const requestEpoch = getUpstreamRequestEpoch(key);
   const isCurrent = () => isUpstreamRequestEpochCurrent(key, requestEpoch);
   if (!upstreamInitialized.has(key)) {
     const initialized = await ensureUpstreamInitialized(upstream, isCurrent);
     if (!initialized.ok) {
+      emitTrace(`[Router] FAIL <- ${targetLabel} init_err (${Date.now() - callStarted}ms): ${initialized.error || 'init failed'}`);
       throw new Error(initialized.error || 'The MCP worker could not establish an active session for this server.');
     }
   }
@@ -1874,8 +1983,11 @@ async function invokeWorkerTool(upstream, toolName, args, extraHeaders) {
     isCurrent
   );
 
-  if (!isCurrent())
+  const elapsedMs = Date.now() - callStarted;
+  if (!isCurrent()) {
+    emitTrace(`[Router] FAIL <- ${targetLabel} superseded (${elapsedMs}ms)`);
     throw new Error('The MCP tool call was superseded by a configuration change.');
+  }
 
   if (!response.ok || !response.data || response.data.error) {
     if (isSessionRejectedResponse(response) ||
@@ -1886,11 +1998,17 @@ async function invokeWorkerTool(upstream, toolName, args, extraHeaders) {
         typeof response.sessionEpoch === 'number' ? response.sessionEpoch : getUpstreamSessionEpoch(key)
       );
     }
+    const formattedErr = formatUpstreamRpcFailure('tools/call ' + toolName, response, upstream);
+    emitTrace(`[Router] FAIL <- ${targetLabel} (${elapsedMs}ms): ${formattedErr}`);
     logUpstreamFailure('tools/call ' + toolName, upstream, response);
-    throw new Error(formatUpstreamRpcFailure('tools/call ' + toolName, response, upstream));
+    throw new Error(formattedErr);
   }
+  localBusyStallsByServer.delete(key);
   clearUpstreamFailure(upstream.id);
-  return protocol.normalizeToolResult(response.data.result, modern);
+  const normalized = protocol.normalizeToolResult(response.data.result, modern);
+  const isToolErr = Boolean(normalized && normalized.isError);
+  emitTrace(`[Router] DONE <- ${targetLabel} ok=${!isToolErr} (${elapsedMs}ms)`);
+  return normalized;
 }
 
 async function handleToolCall(rpcMsg) {
@@ -2022,6 +2140,7 @@ function promoteUpstreamConnectionState(previous, current) {
     upstreamLegacyVersions,
     pinnedRouteByServer,
     lastUpstreamFailureByServer,
+    localBusyStallsByServer,
     legacySseConnections,
     stdioKnownToolsByServer
   ]) {
@@ -2074,6 +2193,7 @@ function resetUpstreamConnectionState(previous, reason, removeFromToolsCache = f
   upstreamLegacyVersions.delete(key);
   upstreamModernUnsupported.delete(key);
   pinnedRouteByServer.delete(key);
+  localBusyStallsByServer.delete(key);
   clearUpstreamFailure(key);
   stdioLastRevalidatedAt.delete(key);
   // preserve stdioKnownToolsByServer across session resets
@@ -2250,6 +2370,19 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && reqUrl.pathname === '/__manager/trace') {
+      const bodyText = await readRequestBody(req);
+      try {
+        const parsed = JSON.parse(bodyText || '{}');
+        if (parsed && typeof parsed.message === 'string' && parsed.message.trim()) {
+          emitTrace(parsed.message);
+        }
+      } catch (_) {}
+      res.writeHead(204, { 'Cache-Control': 'no-store' });
+      res.end();
+      return;
+    }
+
     if (req.method === 'POST' && reqUrl.pathname === '/__manager/control/complete') {
       const bodyText = await readRequestBody(req);
       const parsed = JSON.parse(bodyText || '{}');
@@ -2285,7 +2418,8 @@ const server = http.createServer(async (req, res) => {
       if (reqUrl.searchParams.get('cache_only') !== '1') await waitForLoadingServers(20000);
       rebuildToolRouteMap();
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify(stateCache.buildCatalog()));
+      const details = reqUrl.searchParams.get('details');
+      res.end(JSON.stringify(stateCache.buildCatalog({ details: details === 'names' ? 'names' : details === '1' })));
       return;
     }
 

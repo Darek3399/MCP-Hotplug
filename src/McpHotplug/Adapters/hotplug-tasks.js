@@ -1,4 +1,6 @@
 'use strict';
+
+const { encodeToon } = require('./hotplug-discovery');
 const crypto=require('node:crypto');
 const {validate}=require('./hotplug-schema-validator');
 const EXT='io.modelcontextprotocol/tasks';
@@ -6,7 +8,7 @@ const CAPABILITIES={tools:{},extensions:{[EXT]:{}}};
 const REQUIRED={requiredCapabilities:{extensions:{[EXT]:{}}}};
 const TASK_GET='@hotplug/task/get';
 const TASK_CANCEL='@hotplug/task/cancel';
-const MODE_SCHEMA={type:'string',enum:['sync','async'],description:'Default sync. Explicit async starts a bounded gateway-local task. With the MCP Tasks capability returns a native task; otherwise use call_tool with tool_id @hotplug/task/get or @hotplug/task/cancel and arguments {task_id: ...}. Cancelling does not undo dispatched work.'};
+const MODE_SCHEMA={type:'string',enum:['sync','async'],description:'Default sync. Explicit async starts a bounded gateway-local task. With the MCP Tasks capability returns a native task; otherwise send one call_tools item with tool_id @hotplug/task/get or @hotplug/task/cancel and arguments {task_id: ...}. Cancelling does not undo dispatched work.'};
 const isObject=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 function supports(params){
   const meta=params&&params._meta;
@@ -14,8 +16,8 @@ function supports(params){
   return isObject(extensions)&&Object.prototype.hasOwnProperty.call(extensions,EXT)&&isObject(extensions[EXT]);
 }
 function fault(code,message,data){return Object.assign(new Error(message),{code,data});}
-function failure(code,message){const data={code,message};return {isError:true,content:[{type:'text',text:JSON.stringify(data)}],structuredContent:data};}
-function textResult(value,attachments=[]){return {content:[{type:'text',text:JSON.stringify(value)},...attachments],structuredContent:value};}
+function failure(code,message){const data={code,message};return {isError:true,content:[{type:'text',text:encodeToon(data)}],structuredContent:data};}
+function textResult(value,attachments=[]){return {content:[{type:'text',text:encodeToon(value)},...attachments],structuredContent:value};}
 function cleanError(error){return String(error&&error.message||error||'Task failed').replace(/Bearer\s+\S+/gi,'Bearer [REDACTED]').replace(/[\r\n]+/g,' ').slice(0,320);}
 class TaskStore {
   constructor({now=Date.now,random=()=>crypto.randomBytes(32).toString('hex'),maxActive=4,maxRecords=32,ttlMs=3600000,maxResultChars=4*1024*1024}={}){
@@ -92,7 +94,7 @@ function createService(dispatcher,{store=new TaskStore()}={}){
         const task=store.create(isCancelled=>dispatcher.callBatch({calls:request.calls,catalogRevision:request.catalog_revision,
           mode:request.mode,stopOnError:request.stop_on_error,isCancelled}));
         return modern&&supports(params)?{resultType:'task',...task}:textResult({task,task_id:task.taskId,
-          instructions:'Poll with call_tool tool_id @hotplug/task/get, arguments {task_id: ...}. Cancel using @hotplug/task/cancel. Do not repeat the original call.'});
+          instructions:'Poll using call_tools with calls: [{tool_id: "@hotplug/task/get", arguments: {task_id: ...}}]. Cancel using @hotplug/task/cancel. Do not repeat the original call.'});
       }catch(e){return failure('TASK_START_FAILED',cleanError(e));}
     },
     fallback(toolId,args){

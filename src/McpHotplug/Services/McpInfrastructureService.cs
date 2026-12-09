@@ -64,6 +64,7 @@ public sealed class McpInfrastructureService : IDisposable
     private static readonly string BinaryHealthEndpoint = LoopbackPrefix + "8005/__manager/health";
     private static readonly string BinaryRootsEndpoint = LoopbackPrefix + "8005/__manager/roots";
     private static readonly string UnrealBuildEndpoint = LoopbackPrefix + "8006/mcp";
+    private static readonly string PythonEndpoint = LoopbackPrefix + "8007/mcp";
     private static readonly string HotplugControlEndpoint = LoopbackPrefix + "8001/__control/mcp";
     private static readonly string FilteredEndpoint = LoopbackPrefix + "8001/mcp";
     private static readonly string HotplugEndpoint = LoopbackPrefix + "8004/mcp";
@@ -74,6 +75,7 @@ public sealed class McpInfrastructureService : IDisposable
     private const int FilesystemPort = 8003;
     private const int BinaryPort = 8005;
     private const int UnrealBuildPort = 8006;
+    private const int PythonPort = 8007;
     private const int FilterPort = 8001;
     private const int HotplugMcpPort = 8004;
     private const int CustomPortRangeStart = 8010;
@@ -86,6 +88,7 @@ public sealed class McpInfrastructureService : IDisposable
     private readonly SemaphoreSlim _routerPushGate = new(1, 1);
     private readonly object _stateLock = new();
     private readonly string _managerApiKey = CreateManagerApiKey();
+    private readonly string _pythonApiKey = CreateManagerApiKey();
     private readonly McpPollManagerClient _pollManagerClient;
     private CancellationTokenSource? _pollCacheCancellation;
     private Task? _pollCacheSubscriptionTask;
@@ -96,6 +99,7 @@ public sealed class McpInfrastructureService : IDisposable
     private volatile ManagedChild? _filesystemGateway;
     private volatile ManagedChild? _binaryMcp;
     private UnrealBuildMcpServer? _unrealBuildServer;
+    private PythonMcpServer? _pythonServer;
     private volatile ManagedChild? _rootsFilter;
     private volatile ManagedChild? _hotplugGateway;
     private DateTime _nextHotplugGatewayRetryUtc = DateTime.MinValue;
@@ -124,7 +128,9 @@ public sealed class McpInfrastructureService : IDisposable
     private bool _hotplugControlEnabled = false;
     private CustomMcpServerEntry? _hotplugControlCustom;
     private bool _unrealBuildEnabled = false;
+    private bool _pythonEnabled = false;
     private CustomMcpServerEntry? _unrealBuildCustom;
+    private CustomMcpServerEntry? _pythonCustom;
     private Dictionary<string, List<string>> _disabledToolsByServer = new(StringComparer.OrdinalIgnoreCase);
     private List<CustomMcpServerEntry> _customServers = new();
 
@@ -171,6 +177,8 @@ public sealed class McpInfrastructureService : IDisposable
                 _hotplugControlEnabled = isEnabled;
             else if (string.Equals(serverId, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase))
                 _unrealBuildEnabled = isEnabled;
+            else if (string.Equals(serverId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase))
+                _pythonEnabled = isEnabled;
             else
             {
                 var custom = _customServers.FirstOrDefault(s => string.Equals(s.Id, serverId, StringComparison.OrdinalIgnoreCase));
@@ -226,7 +234,9 @@ public sealed class McpInfrastructureService : IDisposable
         _hotplugControlCustom = settings.HotplugControlMcpCustom?.Clone();
         _hotplugControlEnabled = settings.HotplugControlMcpEnabled ?? false;
         _unrealBuildCustom = settings.UnrealBuildMcpCustom?.Clone();
+        _pythonCustom = settings.PythonMcpCustom?.Clone();
         _unrealBuildEnabled = settings.UnrealBuildMcpEnabled ?? false;
+        _pythonEnabled = settings.PythonMcpEnabled ?? false;
         _disabledToolsByServer = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         if (settings.DisabledToolsByServer != null)
         {
@@ -242,6 +252,7 @@ public sealed class McpInfrastructureService : IDisposable
         _desiredEnabledById[SettingsStore.BuiltInBinaryId] = _binaryEnabled;
         _desiredEnabledById[SettingsStore.BuiltInHotplugControlId] = _hotplugControlEnabled;
         _desiredEnabledById[SettingsStore.BuiltInUnrealBuildId] = _unrealBuildEnabled;
+        _desiredEnabledById[SettingsStore.BuiltInPythonId] = _pythonEnabled;
         foreach (var s in _customServers)
             _desiredEnabledById[s.Id] = s.Enabled;
 
@@ -378,6 +389,33 @@ public sealed class McpInfrastructureService : IDisposable
             ApplyDesiredEnabledToStatus(ueBuildStatus, _unrealBuildEnabled);
         }
 
+        var pythonName = (_pythonCustom != null && !string.IsNullOrWhiteSpace(_pythonCustom.Name))
+            ? _pythonCustom.Name!
+            : "Python MCP";
+        if (!_statusById.TryGetValue(SettingsStore.BuiltInPythonId, out var pythonStatus))
+        {
+            _statusById[SettingsStore.BuiltInPythonId] = new ServerRuntimeStatus
+            {
+                Id = SettingsStore.BuiltInPythonId,
+                Name = pythonName,
+                Subtitle = I18n.Tr("Выполнение Python-кода в отдельных процессах", "Execute Python code in independent processes"),
+                EndpointDisplay = "8007",
+                PathDisplay = "/mcp",
+                TransportBadge = "BUILT-IN",
+                UpstreamUrl = PythonEndpoint,
+                IsBuiltIn = true,
+                IsEnabled = _pythonEnabled,
+                HealthState = _pythonEnabled ? McpServerHealthState.Waiting : McpServerHealthState.Disabled,
+                StatusText = _pythonEnabled ? I18n.Tr("Установка связи MCP…", "Establishing MCP connection…") : I18n.Tr("Выключен", "Disabled")
+            };
+        }
+        else
+        {
+            pythonStatus.Name = pythonName;
+            pythonStatus.Subtitle = I18n.Tr("Выполнение Python-кода в отдельных процессах", "Execute Python code in independent processes");
+            ApplyDesiredEnabledToStatus(pythonStatus, _pythonEnabled);
+        }
+
         foreach (var server in _customServers)
         {
             if (_statusById.TryGetValue(server.Id, out var existingStatus))
@@ -442,6 +480,7 @@ public sealed class McpInfrastructureService : IDisposable
             string.Equals(serverId, SettingsStore.BuiltInBinaryId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(serverId, SettingsStore.BuiltInHotplugControlId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(serverId, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(serverId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(serverId, SettingsStore.BuiltInUnrealId, StringComparison.OrdinalIgnoreCase))
             return true;
         try
@@ -471,6 +510,7 @@ public sealed class McpInfrastructureService : IDisposable
             string.Equals(serverId, SettingsStore.BuiltInBinaryId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(serverId, SettingsStore.BuiltInHotplugControlId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(serverId, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(serverId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(serverId, SettingsStore.BuiltInUnrealId, StringComparison.OrdinalIgnoreCase))
             return;
         try
@@ -491,6 +531,7 @@ public sealed class McpInfrastructureService : IDisposable
             string.Equals(serverId, SettingsStore.BuiltInBinaryId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(serverId, SettingsStore.BuiltInHotplugControlId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(serverId, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(serverId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(serverId, SettingsStore.BuiltInUnrealId, StringComparison.OrdinalIgnoreCase))
             return;
 
@@ -648,6 +689,7 @@ public sealed class McpInfrastructureService : IDisposable
                 SettingsStore.BuiltInBinaryId,
                 SettingsStore.BuiltInHotplugControlId,
                 SettingsStore.BuiltInUnrealBuildId,
+                SettingsStore.BuiltInPythonId,
                 SettingsStore.BuiltInUnrealId,
                 "_shared"
             };
@@ -744,6 +786,7 @@ public sealed class McpInfrastructureService : IDisposable
                 _desiredRoots,
                 string.Equals(forceRetryServerId, SettingsStore.BuiltInBinaryId, StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
             ReconcileUnrealBuildServer(string.Equals(forceRetryServerId, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase));
+            ReconcilePythonServer(string.Equals(forceRetryServerId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase));
             PublishCurrentSnapshot();
 
             // 3. Запускаем роутер (:8001) и открываем SSE-канал статусов
@@ -871,6 +914,7 @@ public sealed class McpInfrastructureService : IDisposable
                     _desiredRoots,
                     forceRestart: false).ConfigureAwait(false);
                 ReconcileUnrealBuildServer(forceRestart: false);
+                ReconcilePythonServer(forceRestart: false);
                 await ReconcileUnrealServerAsync().ConfigureAwait(false);
                 await ReconcileCustomServersAsync(
                     routerDependencies,
@@ -928,6 +972,11 @@ public sealed class McpInfrastructureService : IDisposable
             if (_unrealBuildEnabled && (_unrealBuildServer == null || !_unrealBuildServer.IsRunning))
             {
                 ReconcileUnrealBuildServer(forceRestart: true);
+                changed = true;
+            }
+            if (_pythonEnabled && (_pythonServer == null || !_pythonServer.IsRunning))
+            {
+                ReconcilePythonServer(forceRestart: true);
                 changed = true;
             }
 
@@ -2066,6 +2115,7 @@ public sealed class McpInfrastructureService : IDisposable
                     !string.Equals(existingStatusId, SettingsStore.BuiltInBinaryId, StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(existingStatusId, SettingsStore.BuiltInHotplugControlId, StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(existingStatusId, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(existingStatusId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase) &&
                     !desiredIds.Contains(existingStatusId))
                 {
                     _statusById.Remove(existingStatusId);
@@ -2618,6 +2668,22 @@ public sealed class McpInfrastructureService : IDisposable
             AddUpstream(SettingsStore.BuiltInUnrealBuildId, ueBuildName, string.Empty, null, "http", "unreal-build-mcp-v1", true, true, "local");
         }
 
+        var pythonName = _pythonCustom != null && !string.IsNullOrWhiteSpace(_pythonCustom.Name)
+            ? _pythonCustom.Name!
+            : "Python MCP";
+        if (!_pythonEnabled)
+        {
+            AddUpstream(SettingsStore.BuiltInPythonId, pythonName, PythonEndpoint, new Dictionary<string, string> { ["X-McpHotplug-Python-Api-Key"] = _pythonApiKey }, "http", "python-mcp-v1", false, false, "local");
+        }
+        else if (_pythonServer != null && _pythonServer.IsRunning)
+        {
+            AddUpstream(SettingsStore.BuiltInPythonId, pythonName, PythonEndpoint, new Dictionary<string, string> { ["X-McpHotplug-Python-Api-Key"] = _pythonApiKey }, "http", "python-mcp-v1", true, false, "local");
+        }
+        else
+        {
+            AddUpstream(SettingsStore.BuiltInPythonId, pythonName, string.Empty, null, "http", "python-mcp-v1", true, true, "local");
+        }
+
         foreach (var configured in _customServers)
         {
             var isHttp = string.Equals(configured.Transport, "http", StringComparison.OrdinalIgnoreCase);
@@ -2992,7 +3058,8 @@ public sealed class McpInfrastructureService : IDisposable
                                 string.Equals(state.ServerId, SettingsStore.BuiltInFilesystemId, StringComparison.OrdinalIgnoreCase) ||
                                 string.Equals(state.ServerId, SettingsStore.BuiltInBinaryId, StringComparison.OrdinalIgnoreCase) ||
                                 string.Equals(state.ServerId, SettingsStore.BuiltInHotplugControlId, StringComparison.OrdinalIgnoreCase) ||
-                                string.Equals(state.ServerId, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase)
+                                string.Equals(state.ServerId, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(state.ServerId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase)
                         };
                         _statusById[state.ServerId] = status;
                     }
@@ -3403,6 +3470,75 @@ public sealed class McpInfrastructureService : IDisposable
         }
     }
 
+    private void ReconcilePythonServer(bool forceRestart)
+    {
+        const string id = SettingsStore.BuiltInPythonId;
+        if (!_statusById.TryGetValue(id, out var status))
+        {
+            status = new ServerRuntimeStatus
+            {
+                Id = id,
+                Name = "Python MCP",
+                Subtitle = I18n.Tr("Выполнение Python-кода в отдельных процессах", "Execute Python code in independent processes"),
+                IsBuiltIn = true,
+                TransportBadge = "BUILT-IN",
+                EndpointDisplay = "8007",
+                PathDisplay = "/mcp",
+                UpstreamUrl = PythonEndpoint
+            };
+            _statusById[id] = status;
+        }
+
+        status.Name = (_pythonCustom != null && !string.IsNullOrWhiteSpace(_pythonCustom.Name))
+            ? _pythonCustom.Name!
+            : "Python MCP";
+        var desiredEnabled = IsDesiredEnabled(id, _pythonEnabled);
+        status.IsEnabled = desiredEnabled;
+
+        if (!desiredEnabled)
+        {
+            if (_pythonServer != null)
+            {
+                try { _pythonServer.Dispose(); } catch { }
+                _pythonServer = null;
+                ErrorLog.LogConnection(I18n.Tr("Python MCP (:8007) остановлен.", "Python MCP (:8007) stopped."));
+            }
+            ApplyDesiredEnabledToStatus(status, false);
+            return;
+        }
+
+        if (_pythonServer != null && _pythonServer.IsRunning && !forceRestart)
+            return;
+
+        if (_pythonServer != null)
+        {
+            try { _pythonServer.Dispose(); } catch { }
+            _pythonServer = null;
+        }
+
+        try
+        {
+            EnsurePortAvailable(PythonPort, "Python MCP");
+            var server = new PythonMcpServer(PythonPort, _pythonApiKey);
+            server.Start();
+            _pythonServer = server;
+            status.UpstreamUrl = PythonEndpoint;
+            if (status.HealthState == McpServerHealthState.Disabled || status.HealthState == McpServerHealthState.Quarantine)
+            {
+                status.HealthState = McpServerHealthState.Waiting;
+                status.StatusText = I18n.Tr("Ожидание проверки MCP endpoint…", "Waiting for MCP endpoint verification…");
+            }
+            ErrorLog.LogConnection(I18n.Tr("Python MCP (:8007) запущен.", "Python MCP (:8007) started."));
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write("McpInfrastructureService.ReconcilePythonServer", ex);
+            status.HealthState = McpServerHealthState.Quarantine;
+            status.StatusText = I18n.Tr("Ошибка запуска Python MCP: ", "Python MCP startup error: ") + ex.Message;
+            status.ToolsCount = 0;
+        }
+    }
+
     private static void WriteBinaryRootsFile(string[] roots)
     {
         var json = McpServerConfigParser.SerializeJson(new Dictionary<string, object?> { ["roots"] = roots ?? Array.Empty<string>() });
@@ -3622,8 +3758,8 @@ public sealed class McpInfrastructureService : IDisposable
             _nextHotplugGatewayRetryUtc = DateTime.MinValue;
             _gatewayStatus = I18n.Tr("Hotplug MCP Gateway (:8004) активен.", "Hotplug MCP Gateway (:8004) is active.");
             ErrorLog.LogConnection(I18n.Tr(
-                "Hotplug MCP Gateway (:8004) запущен. Внешние инструменты: all_tools, call_tool, call_tools.",
-                "Hotplug MCP Gateway (:8004) started. External tools: all_tools, call_tool, call_tools."));
+                "Hotplug MCP Gateway (:8004) запущен. Внешние инструменты: all_tools, call_tools.",
+                "Hotplug MCP Gateway (:8004) started. External tools: all_tools, call_tools."));
             PublishCurrentSnapshot();
         }
         catch (Exception exception)
@@ -4280,6 +4416,7 @@ public sealed class McpInfrastructureService : IDisposable
             if (_statusById.TryGetValue(SettingsStore.BuiltInBinaryId, out var bin)) list.Add(bin);
             if (_statusById.TryGetValue(SettingsStore.BuiltInHotplugControlId, out var ctrl)) list.Add(ctrl);
             if (_statusById.TryGetValue(SettingsStore.BuiltInUnrealBuildId, out var ueBuild)) list.Add(ueBuild);
+            if (_statusById.TryGetValue(SettingsStore.BuiltInPythonId, out var python)) list.Add(python);
             foreach (var custom in _customServers)
                 if (_statusById.TryGetValue(custom.Id, out var s)) list.Add(s);
             return list;
@@ -4427,6 +4564,11 @@ public sealed class McpInfrastructureService : IDisposable
             try { _unrealBuildServer.Dispose(); } catch { }
             _unrealBuildServer = null;
         }
+        if (_pythonServer != null)
+        {
+            try { _pythonServer.Dispose(); } catch { }
+            _pythonServer = null;
+        }
         await StopChildAsync(_filesystemGateway).ConfigureAwait(false); _filesystemGateway = null;
         if (verifyPortRelease)
         {
@@ -4435,6 +4577,7 @@ public sealed class McpInfrastructureService : IDisposable
             await WaitForPortReleaseAsync(FilesystemPort, 3000).ConfigureAwait(false);
             await WaitForPortReleaseAsync(BinaryPort, 3000).ConfigureAwait(false);
             await WaitForPortReleaseAsync(UnrealBuildPort, 3000).ConfigureAwait(false);
+            await WaitForPortReleaseAsync(PythonPort, 3000).ConfigureAwait(false);
         }
         return new List<string>();
     }

@@ -729,6 +729,10 @@ public partial class MainWindow : Window
         {
             _settings.UnrealBuildMcpEnabled = isEnabled;
         }
+        else if (string.Equals(serverId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase))
+        {
+            _settings.PythonMcpEnabled = isEnabled;
+        }
         else
         {
             var custom = _settings.CustomServers.FirstOrDefault(s => string.Equals(s.Id, serverId, StringComparison.OrdinalIgnoreCase));
@@ -924,6 +928,14 @@ public partial class MainWindow : Window
                         updated = true;
                     }
                 }
+                else if (string.Equals(serverId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase))
+                {
+                    if ((_settings.PythonMcpEnabled == true) != isEnabled)
+                    {
+                        _settings.PythonMcpEnabled = isEnabled;
+                        updated = true;
+                    }
+                }
                 else
                 {
                     var custom = _settings.CustomServers.FirstOrDefault(s => string.Equals(s.Id, serverId, StringComparison.OrdinalIgnoreCase));
@@ -1039,6 +1051,7 @@ public partial class MainWindow : Window
                                string.Equals(baseId, SettingsStore.BuiltInBinaryId, StringComparison.OrdinalIgnoreCase) ||
                                string.Equals(baseId, SettingsStore.BuiltInHotplugControlId, StringComparison.OrdinalIgnoreCase) ||
                                string.Equals(baseId, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(baseId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase) ||
                                (candidate.Args != null && candidate.Args.Any(a => a != null && a.IndexOf("server-filesystem", StringComparison.OrdinalIgnoreCase) >= 0));
             var existingDup = _settings.CustomServers.FirstOrDefault(s =>
                 string.Equals(s.Id, baseId, StringComparison.OrdinalIgnoreCase) ||
@@ -1188,6 +1201,22 @@ public partial class MainWindow : Window
             if (renameDlg.ShowDialog() != true || string.IsNullOrWhiteSpace(renameDlg.ServerName)) return;
             _settings.UnrealBuildMcpCustom ??= new CustomMcpServerEntry { Id = SettingsStore.BuiltInUnrealBuildId, Transport = "http" };
             _settings.UnrealBuildMcpCustom.Name = renameDlg.ServerName;
+            if (!SaveSettings()) return;
+            await SyncMcpInfrastructureAsync();
+            return;
+        }
+
+        if (string.Equals(serverId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase))
+        {
+            var currentPythonName = _settings.PythonMcpCustom?.Name ?? "Python MCP";
+            var renameDlg = new FilesystemRenameDialog(
+                currentPythonName,
+                I18n.Tr("Переименовать Python MCP", "Rename Python MCP"),
+                I18n.Tr("Отображаемое имя для Python MCP:", "Display name for Python MCP:"))
+            { Owner = this };
+            if (renameDlg.ShowDialog() != true || string.IsNullOrWhiteSpace(renameDlg.ServerName)) return;
+            _settings.PythonMcpCustom ??= new CustomMcpServerEntry { Id = SettingsStore.BuiltInPythonId, Transport = "http" };
+            _settings.PythonMcpCustom.Name = renameDlg.ServerName;
             if (!SaveSettings()) return;
             await SyncMcpInfrastructureAsync();
             return;
@@ -1415,7 +1444,8 @@ public partial class MainWindow : Window
         if (string.Equals(serverId, SettingsStore.BuiltInFilesystemId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(serverId, SettingsStore.BuiltInBinaryId, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(serverId, SettingsStore.BuiltInHotplugControlId, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(serverId, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase))
+            string.Equals(serverId, SettingsStore.BuiltInUnrealBuildId, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(serverId, SettingsStore.BuiltInPythonId, StringComparison.OrdinalIgnoreCase))
             return;
 
         if (string.Equals(serverId, SettingsStore.BuiltInUnrealId, StringComparison.OrdinalIgnoreCase))
@@ -1473,6 +1503,7 @@ public partial class MainWindow : Window
         _settings.BinaryMcpEnabled = enableAll || enabledSet.Contains(SettingsStore.BuiltInBinaryId);
         _settings.HotplugControlMcpEnabled = enableAll || enabledSet.Contains(SettingsStore.BuiltInHotplugControlId);
         _settings.UnrealBuildMcpEnabled = enableAll || enabledSet.Contains(SettingsStore.BuiltInUnrealBuildId);
+        _settings.PythonMcpEnabled = enabledSet.Contains(SettingsStore.BuiltInPythonId) || (enableAll && _settings.PythonMcpEnabled == true);
 
         foreach (var srv in _settings.CustomServers)
             srv.Enabled = enableAll || enabledSet.Contains(srv.Id);
@@ -1543,6 +1574,11 @@ public partial class MainWindow : Window
         {
             enabledIds.Add(SettingsStore.BuiltInUnrealBuildId);
             enabledNames.Add(_settings.UnrealBuildMcpCustom?.Name ?? "Unreal Build MCP");
+        }
+        if (_settings.PythonMcpEnabled == true)
+        {
+            enabledIds.Add(SettingsStore.BuiltInPythonId);
+            enabledNames.Add(_settings.PythonMcpCustom?.Name ?? "Python MCP");
         }
         foreach (var srv in _settings.CustomServers.Where(s => s.Enabled))
         {
@@ -2337,7 +2373,7 @@ public partial class MainWindow : Window
             try { _tailscaleManager.Dispose(); } catch { }
         }
 
-        var corePorts = new[] { 18006, 8001, 8003, 8004, 8005, 8006 };
+        var corePorts = new[] { 18006, 8001, 8003, 8004, 8005, 8006, 8007 };
         var deadline = DateTime.UtcNow.AddSeconds(6);
         while (DateTime.UtcNow < deadline)
         {
@@ -2977,6 +3013,7 @@ public partial class MainWindow : Window
         public bool BinaryEnabled { get; set; }
         public bool HotplugControlEnabled { get; set; }
         public bool UnrealBuildEnabled { get; set; }
+        public bool PythonEnabled { get; set; }
         public string? ActivePresetId { get; set; }
         public Dictionary<string, bool> CustomEnabledById { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, List<string>> DisabledToolsByServer { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -3011,6 +3048,7 @@ public partial class MainWindow : Window
                 BinaryEnabled = settings.BinaryMcpEnabled != false,
                 HotplugControlEnabled = settings.HotplugControlMcpEnabled == true,
                 UnrealBuildEnabled = settings.UnrealBuildMcpEnabled == true,
+                PythonEnabled = settings.PythonMcpEnabled == true,
                 ActivePresetId = settings.ActivePresetId,
                 CustomEnabledById = customMap,
                 DisabledToolsByServer = disabledMap
@@ -3024,6 +3062,7 @@ public partial class MainWindow : Window
                 BinaryEnabled != other.BinaryEnabled ||
                 HotplugControlEnabled != other.HotplugControlEnabled ||
                 UnrealBuildEnabled != other.UnrealBuildEnabled ||
+                PythonEnabled != other.PythonEnabled ||
                 !string.Equals(ActivePresetId, other.ActivePresetId, StringComparison.OrdinalIgnoreCase))
                 return false;
 
@@ -3070,6 +3109,11 @@ public partial class MainWindow : Window
             {
                 settings.UnrealBuildMcpEnabled = UnrealBuildEnabled;
                 changedServers[SettingsStore.BuiltInUnrealBuildId] = UnrealBuildEnabled;
+            }
+            if ((settings.PythonMcpEnabled == true) != PythonEnabled)
+            {
+                settings.PythonMcpEnabled = PythonEnabled;
+                changedServers[SettingsStore.BuiltInPythonId] = PythonEnabled;
             }
             foreach (var srv in settings.CustomServers ?? new List<CustomMcpServerEntry>())
             {

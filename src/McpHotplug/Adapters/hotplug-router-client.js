@@ -14,14 +14,27 @@ class HotplugRouterClient {
     }
   }
 
-  async getCachedCatalog(cacheOnly = false) {
-    return this.getJson('/__manager/catalog' + (cacheOnly ? '?cache_only=1' : ''), 25000);
+  async getServerStates(timeoutMs = 1500) {
+    return this.getJson('/__manager/state', timeoutMs);
+  }
+
+  async getCachedCatalog(cacheOnly = false, details = false) {
+    const params = new URLSearchParams();
+    if (cacheOnly) params.set('cache_only', '1');
+    if (details) params.set('details', details === 'names' ? 'names' : '1');
+    return this.getJson('/__manager/catalog' + (params.size ? '?' + params : ''), 25000);
   }
 
   async getServerCache(serverId) {
     const url = new URL('/__manager/server', this.endpoint.origin);
     url.searchParams.set('id', String(serverId));
     return this.getJson(url.pathname + url.search, 25000);
+  }
+
+  async getServerToolsTree(serverId) {
+    const url = new URL('/__manager/server/tools', this.endpoint.origin);
+    url.searchParams.set('id', String(serverId));
+    return this.getJson(url.pathname + url.search, 15000);
   }
 
   async callServerTool(serverId, toolName, serverRevision, args) {
@@ -31,6 +44,30 @@ class HotplugRouterClient {
       serverRevision: String(serverRevision),
       arguments: args && typeof args === 'object' && !Array.isArray(args) ? args : {}
     }, 60000);
+  }
+
+  sendTrace(message) {
+    if (!message) return;
+    try {
+      const body = Buffer.from(JSON.stringify({ message: String(message) }), 'utf8');
+      const request = http.request({
+        hostname: this.endpoint.hostname,
+        port: this.endpoint.port || 80,
+        path: '/__manager/trace',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': body.length,
+          'X-McpHotplug-Manager-Key': process.env.MCPHOTPLUG_MANAGER_API_KEY || ''
+        },
+        timeout: 1500
+      }, response => {
+        response.resume();
+      });
+      request.on('timeout', () => { try { request.destroy(); } catch (_) {} });
+      request.on('error', () => {});
+      request.end(body);
+    } catch (_) {}
   }
 
   postJson(path, payload, timeoutMs = 60000) {

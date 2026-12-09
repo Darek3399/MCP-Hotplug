@@ -81,13 +81,20 @@ internal sealed class TailscaleRoute : IEquatable<TailscaleRoute>
 
 internal sealed class TailscaleControlplaneFailureEventArgs : EventArgs
 {
-    public TailscaleControlplaneFailureEventArgs(TailscaleRoute route, string host, string reason, long bytesUp, long bytesDown)
+    public TailscaleControlplaneFailureEventArgs(
+        TailscaleRoute route,
+        string host,
+        string reason,
+        long bytesUp,
+        long bytesDown,
+        bool isDerp = false)
     {
         Route = route;
         Host = host;
         Reason = reason;
         BytesUp = bytesUp;
         BytesDown = bytesDown;
+        IsDerp = isDerp;
     }
 
     public TailscaleRoute Route { get; }
@@ -95,6 +102,7 @@ internal sealed class TailscaleControlplaneFailureEventArgs : EventArgs
     public string Reason { get; }
     public long BytesUp { get; }
     public long BytesDown { get; }
+    public bool IsDerp { get; }
 }
 
 internal enum TailscaleFailureCause
@@ -427,16 +435,18 @@ internal static class TailscaleNetworkProbe
     }
 
     /// <summary>
-    /// Full end-to-end TLS (real SNI) + multi-request HTTP/1.1 keep-alive probe to controlplane.tailscale.com/key?v=148.
-    /// Sending 3 sequential requests over the same TLS session guarantees >= 5 client packets on the wire,
-    /// reliably detecting ISP/TSPU post-handshake blackholes (e.g. drops on packet #5 for split ClientHello).
+    /// Full end-to-end TLS (real SNI) + HTTP/1.1 probe to controlplane.tailscale.com/key?v=148.
+    /// Direct-family routes send 3 sequential keep-alive requests over the same TLS session (>= 5 client packets
+    /// on the wire) to reliably detect ISP/TSPU post-handshake blackholes (e.g. drops on packet #5 for split ClientHello).
+    /// Proxy routes (HTTP CONNECT / SOCKS5) carry traffic inside the proxy/VPN tunnel and complete after 1 full
+    /// TLS + HTTP 200 exchange so cold VPN handshakes stay well within the race timeout.
     /// </summary>
     public static async Task<(bool Ok, int LatencyMs, string Error)> ProbeControlplaneAsync(
         TailscaleRoute route,
         int timeoutMs,
         CancellationToken cancellationToken)
     {
-        const int probeRequestCount = 3;
+        var probeRequestCount = route.IsDirectFamily ? 3 : 1;
         var sw = Stopwatch.StartNew();
         TcpClient? client = null;
         try
@@ -1405,6 +1415,7 @@ internal sealed class TailscaleSmartRelay : IDisposable
     private long _nextTunnelId;
     private int _consecutiveConnectFailures;
     private DateTime _lastFailureSignalUtc = DateTime.MinValue;
+    private DateTime _lastDerpTransportErrorUtc = DateTime.MinValue;
     private bool _disposed;
 
     public event EventHandler<string>? RouteFailureDetected;
@@ -1491,6 +1502,7 @@ internal sealed class TailscaleSmartRelay : IDisposable
             if (changed || abortExistingTunnels)
                 _routeGeneration++;
             _consecutiveConnectFailures = 0;
+            _lastDerpTransportErrorUtc = DateTime.MinValue;
         }
 
         var activeCount = _activeTunnels.Count;
@@ -1509,7 +1521,7 @@ internal sealed class TailscaleSmartRelay : IDisposable
         {
             // The owning handler removes and disposes the tunnel in its finally.
             // Removing it here used to lose the linked cancellation source.
-            kv.Value.Abort();
+            kv.Value.AbortExternal();
         }
     }
 
@@ -1596,9 +1608,13 @@ internal sealed class TailscaleSmartRelay : IDisposable
                 _activeTunnels[tunnelId] = tunnel;
                 if (!IsGenerationCurrent(capturedGen))
                 {
-                    tunnel.Abort();
+                    tunnel.AbortExternal();
                     return;
                 }
+
+                var isControlplane = IsControlplaneHost(host);
+                var isDerp = IsDerpHost(host);
+                var isCritical = isControlplane || isDerp;
 
                 var connectSw = Stopwatch.StartNew();
                 try
@@ -1610,13 +1626,13 @@ internal sealed class TailscaleSmartRelay : IDisposable
                         .ConfigureAwait(false);
                     if (tunnel.IsAborted || !IsGenerationCurrent(capturedGen))
                     {
-                        tunnel.Abort();
+                        tunnel.AbortExternal();
                         return;
                     }
                     tunnel.AttachUpstream(upstream);
                     Interlocked.Exchange(ref _consecutiveConnectFailures, 0);
                 }
-                catch (Exception) when (tunnel.IsAborted || shutdownToken.IsCancellationRequested)
+                catch (Exception) when (tunnel.IsExternallyAborted || shutdownToken.IsCancellationRequested)
                 {
                     return;
                 }
@@ -1626,8 +1642,8 @@ internal sealed class TailscaleSmartRelay : IDisposable
                         ErrorLog.LogConnection($"[Tailscale][Relay] CONNECT {host}:{port} via {effectiveRoute} FAILED in {connectSw.ElapsedMilliseconds}ms: {ex.GetType().Name}: {ex.Message}");
                     await SendSimpleHttpResponseAsync(clientStream, "502 Bad Gateway").ConfigureAwait(false);
                     RecordConnectFailure(effectiveRoute, $"{host}:{port} -> {ex.Message}");
-                    if (IsControlplaneHost(host))
-                        RaiseControlplaneFailure(effectiveRoute, host, $"connect_failed: {ex.Message}", 0, 0);
+                    if (isCritical)
+                        RaiseControlplaneFailure(effectiveRoute, host, $"connect_failed: {ex.Message}", 0, 0, isDerp);
                     return;
                 }
 
@@ -1640,27 +1656,76 @@ internal sealed class TailscaleSmartRelay : IDisposable
                 var upstreamStream = upstream.GetStream();
                 var tunnelSw = Stopwatch.StartNew();
 
+                CancellationTokenSource? handshakeWatchdogCts = null;
+                Task? handshakeWatchdogTask = null;
+                if (isCritical)
+                {
+                    handshakeWatchdogCts = CancellationTokenSource.CreateLinkedTokenSource(tunnel.Token);
+                    handshakeWatchdogTask = MonitorFirstResponseAsync(stats, tunnel, handshakeWatchdogCts.Token);
+                }
+
                 var c2u = PumpClientToUpstreamAsync(clientStream, upstreamStream, effectiveRoute.Kind, upstream, tunnel, stats, tunnel.Token);
                 var u2c = CopyStreamSafeAsync(upstreamStream, clientStream, client, tunnel, stats, isUpstreamToClient: true, tunnel.Token);
-                await WaitTunnelFinishAsync(c2u, u2c, tunnel, tunnel.Token).ConfigureAwait(false);
+                try
+                {
+                    await WaitTunnelFinishAsync(c2u, u2c, tunnel, tunnel.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (handshakeWatchdogCts != null)
+                    {
+                        try { handshakeWatchdogCts.Cancel(); } catch { }
+                        if (handshakeWatchdogTask != null)
+                        {
+                            try { await handshakeWatchdogTask.ConfigureAwait(false); } catch { }
+                        }
+                        handshakeWatchdogCts.Dispose();
+                    }
+                }
 
+                var bytesUp = Interlocked.Read(ref stats.BytesUp);
+                var bytesDown = Interlocked.Read(ref stats.BytesDown);
                 var hadTransportError = !string.IsNullOrEmpty(stats.ErrorUp) || !string.IsNullOrEmpty(stats.ErrorDown);
-                var hadZeroResponse = stats.BytesUp > 0 && stats.BytesDown == 0;
-                if (ErrorLog.Enabled && (hadZeroResponse || hadTransportError))
+                var hadZeroResponse = bytesUp > 0 && bytesDown == 0;
+                if (ErrorLog.Enabled && (isCritical || hadZeroResponse || hadTransportError))
                 {
                     ErrorLog.LogConnection(
                         $"[Tailscale][Relay] CONNECT {host}:{port} via {effectiveRoute} closed in {tunnelSw.ElapsedMilliseconds}ms " +
-                        $"(up={stats.BytesUp}B, down={stats.BytesDown}B, firstChunk={stats.FirstChunkLen}B, aborted={tunnel.IsAborted}" +
+                        $"(up={bytesUp}B, down={bytesDown}B, firstChunk={stats.FirstChunkLen}B, extAbort={tunnel.IsExternallyAborted}" +
+                        $"{(stats.HandshakeTimedOut ? ", handshakeTimeout=True" : "")}" +
                         $"{(string.IsNullOrEmpty(stats.ErrorUp) ? "" : ", errUp=" + stats.ErrorUp)}" +
                         $"{(string.IsNullOrEmpty(stats.ErrorDown) ? "" : ", errDown=" + stats.ErrorDown)})");
                 }
 
-                if (!tunnel.IsAborted && !shutdownToken.IsCancellationRequested && IsControlplaneHost(host) && (hadZeroResponse || hadTransportError))
+                if (!tunnel.IsExternallyAborted && !shutdownToken.IsCancellationRequested && isCritical)
                 {
-                    var reason = hadZeroResponse
-                        ? $"zero_down_after_{stats.BytesUp}B_up"
-                        : (!string.IsNullOrEmpty(stats.ErrorDown) ? stats.ErrorDown! : stats.ErrorUp!);
-                    RaiseControlplaneFailure(effectiveRoute, host, reason, stats.BytesUp, stats.BytesDown);
+                    var shouldSignal = false;
+                    if (hadZeroResponse || stats.HandshakeTimedOut)
+                    {
+                        shouldSignal = true;
+                    }
+                    else if (hadTransportError)
+                    {
+                        if (isControlplane)
+                        {
+                            shouldSignal = true;
+                        }
+                        else if (isDerp)
+                        {
+                            // A short-lived DERP drop (< 30s) or repeated DERP transport drops within 90s indicate a failing route.
+                            shouldSignal = tunnelSw.ElapsedMilliseconds < 30000 || RecordRecentDerpTransportError();
+                        }
+                    }
+
+                    if (shouldSignal)
+                    {
+                        var reason = stats.HandshakeTimedOut
+                            ? $"handshake_timeout_after_{bytesUp}B_up"
+                            : (hadZeroResponse
+                                ? $"zero_down_after_{bytesUp}B_up"
+                                : (!string.IsNullOrEmpty(stats.ErrorDown) ? stats.ErrorDown! : stats.ErrorUp!));
+                        RaiseControlplaneFailure(effectiveRoute, host, reason, bytesUp, bytesDown, isDerp);
+                    }
                 }
             }
             else
@@ -1677,7 +1742,7 @@ internal sealed class TailscaleSmartRelay : IDisposable
                 _activeTunnels[tunnelId] = tunnel;
                 if (!IsGenerationCurrent(capturedGen))
                 {
-                    tunnel.Abort();
+                    tunnel.AbortExternal();
                     return;
                 }
 
@@ -1700,13 +1765,13 @@ internal sealed class TailscaleSmartRelay : IDisposable
                     }
                     if (tunnel.IsAborted || !IsGenerationCurrent(capturedGen))
                     {
-                        tunnel.Abort();
+                        tunnel.AbortExternal();
                         return;
                     }
                     tunnel.AttachUpstream(upstream);
                     Interlocked.Exchange(ref _consecutiveConnectFailures, 0);
                 }
-                catch (Exception) when (tunnel.IsAborted || shutdownToken.IsCancellationRequested)
+                catch (Exception) when (tunnel.IsExternallyAborted || shutdownToken.IsCancellationRequested)
                 {
                     return;
                 }
@@ -1736,18 +1801,21 @@ internal sealed class TailscaleSmartRelay : IDisposable
                     await upstreamStream.WriteAsync(outboundBytes, 0, outboundBytes.Length).ConfigureAwait(false);
                     await upstreamStream.FlushAsync().ConfigureAwait(false);
                 }
-                stats.BytesUp += outboundBytes.Length;
+                Interlocked.Add(ref stats.BytesUp, outboundBytes.Length);
+                Interlocked.CompareExchange(ref stats.FirstUpTimestamp, Stopwatch.GetTimestamp(), 0);
 
                 var tunnelSw = Stopwatch.StartNew();
                 var c2u = CopyStreamSafeAsync(clientStream, upstreamStream, upstream, tunnel, stats, isUpstreamToClient: false, tunnel.Token);
                 var u2c = CopyStreamSafeAsync(upstreamStream, clientStream, client, tunnel, stats, isUpstreamToClient: true, tunnel.Token);
                 await WaitTunnelFinishAsync(c2u, u2c, tunnel, tunnel.Token).ConfigureAwait(false);
 
-                if (ErrorLog.Enabled && (stats.BytesDown == 0 || !string.IsNullOrEmpty(stats.ErrorUp) || !string.IsNullOrEmpty(stats.ErrorDown)))
+                var plainUp = Interlocked.Read(ref stats.BytesUp);
+                var plainDown = Interlocked.Read(ref stats.BytesDown);
+                if (ErrorLog.Enabled && (plainDown == 0 || !string.IsNullOrEmpty(stats.ErrorUp) || !string.IsNullOrEmpty(stats.ErrorDown)))
                 {
                     ErrorLog.LogConnection(
                         $"[Tailscale][Relay] {method} {targetUri.Host}:{targetUri.Port} via {effectiveRoute} closed in {tunnelSw.ElapsedMilliseconds}ms " +
-                        $"(up={stats.BytesUp}B, down={stats.BytesDown}B, aborted={tunnel.IsAborted}" +
+                        $"(up={plainUp}B, down={plainDown}B, extAbort={tunnel.IsExternallyAborted}" +
                         $"{(string.IsNullOrEmpty(stats.ErrorUp) ? "" : ", errUp=" + stats.ErrorUp)}" +
                         $"{(string.IsNullOrEmpty(stats.ErrorDown) ? "" : ", errDown=" + stats.ErrorDown)})");
                 }
@@ -1765,6 +1833,39 @@ internal sealed class TailscaleSmartRelay : IDisposable
         }
     }
 
+    private static async Task MonitorFirstResponseAsync(TunnelStats stats, ActiveTunnel tunnel, CancellationToken cancellationToken)
+    {
+        const double firstResponseTimeoutMs = 6500.0;
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                if (Interlocked.Read(ref stats.BytesDown) > 0)
+                    return;
+
+                var firstUpTs = Interlocked.Read(ref stats.FirstUpTimestamp);
+                if (firstUpTs != 0)
+                {
+                    var elapsedMs = (Stopwatch.GetTimestamp() - firstUpTs) * 1000.0 / Stopwatch.Frequency;
+                    if (elapsedMs >= firstResponseTimeoutMs)
+                    {
+                        if (Interlocked.Read(ref stats.BytesDown) > 0)
+                            return;
+                        stats.HandshakeTimedOut = true;
+                        if (string.IsNullOrEmpty(stats.ErrorDown))
+                            stats.ErrorDown = "handshake_timeout_no_response";
+                        tunnel.Abort();
+                        return;
+                    }
+                }
+
+                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
+
     private bool IsGenerationCurrent(long capturedGen)
     {
         lock (_sync) return _routeGeneration == capturedGen;
@@ -1773,11 +1874,30 @@ internal sealed class TailscaleSmartRelay : IDisposable
     private static bool IsControlplaneHost(string host) =>
         string.Equals(host?.Trim(), TailscaleNetworkProbe.ControlplaneHost, StringComparison.OrdinalIgnoreCase);
 
-    private void RaiseControlplaneFailure(TailscaleRoute route, string host, string reason, long bytesUp, long bytesDown)
+    private static bool IsDerpHost(string host)
+    {
+        var h = (host ?? string.Empty).Trim().TrimEnd('.');
+        return h.StartsWith("derp", StringComparison.OrdinalIgnoreCase) &&
+               h.EndsWith(".tailscale.com", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool RecordRecentDerpTransportError()
+    {
+        var now = DateTime.UtcNow;
+        lock (_sync)
+        {
+            var repeated = _lastDerpTransportErrorUtc != DateTime.MinValue &&
+                           (now - _lastDerpTransportErrorUtc) <= TimeSpan.FromSeconds(90);
+            _lastDerpTransportErrorUtc = now;
+            return repeated;
+        }
+    }
+
+    private void RaiseControlplaneFailure(TailscaleRoute route, string host, string reason, long bytesUp, long bytesDown, bool isDerp = false)
     {
         if (ErrorLog.Enabled)
-            ErrorLog.LogConnection($"[Tailscale][Relay] ControlplaneTunnelFailed route={route}, host={host}, reason={reason}, up={bytesUp}B, down={bytesDown}B");
-        try { ControlplaneTunnelFailed?.Invoke(this, new TailscaleControlplaneFailureEventArgs(route, host, reason, bytesUp, bytesDown)); } catch { }
+            ErrorLog.LogConnection($"[Tailscale][Relay] {(isDerp ? "DerpTunnelFailed" : "ControlplaneTunnelFailed")} route={route}, host={host}, reason={reason}, up={bytesUp}B, down={bytesDown}B");
+        try { ControlplaneTunnelFailed?.Invoke(this, new TailscaleControlplaneFailureEventArgs(route, host, reason, bytesUp, bytesDown, isDerp)); } catch { }
     }
 
     private void RecordConnectFailure(TailscaleRoute route, string reason)
@@ -1852,7 +1972,8 @@ internal sealed class TailscaleSmartRelay : IDisposable
                     return;
                 }
                 stats.FirstChunkLen = firstBytes;
-                stats.BytesUp += firstBytes;
+                Interlocked.Add(ref stats.BytesUp, firstBytes);
+                Interlocked.CompareExchange(ref stats.FirstUpTimestamp, Stopwatch.GetTimestamp(), 0);
             }
         }
         catch (Exception ex)
@@ -1889,9 +2010,14 @@ internal sealed class TailscaleSmartRelay : IDisposable
                 await destination.WriteAsync(buffer, 0, read).ConfigureAwait(false);
                 await destination.FlushAsync().ConfigureAwait(false);
                 if (isUpstreamToClient)
-                    stats.BytesDown += read;
+                {
+                    Interlocked.Add(ref stats.BytesDown, read);
+                }
                 else
-                    stats.BytesUp += read;
+                {
+                    Interlocked.Add(ref stats.BytesUp, read);
+                    Interlocked.CompareExchange(ref stats.FirstUpTimestamp, Stopwatch.GetTimestamp(), 0);
+                }
             }
         }
         catch (Exception ex)
@@ -1969,9 +2095,11 @@ internal sealed class TailscaleSmartRelay : IDisposable
     {
         public long BytesUp;
         public long BytesDown;
+        public long FirstUpTimestamp;
         public int FirstChunkLen;
         public string? ErrorUp;
         public string? ErrorDown;
+        public volatile bool HandshakeTimedOut;
     }
 
     private sealed class ActiveTunnel : IDisposable
@@ -1980,9 +2108,11 @@ internal sealed class TailscaleSmartRelay : IDisposable
         private readonly CancellationTokenSource _cts;
         private TcpClient? _upstream;
         private int _aborted;
+        private int _externallyAborted;
         private int _disposed;
 
         public bool IsAborted => Volatile.Read(ref _aborted) != 0;
+        public bool IsExternallyAborted => Volatile.Read(ref _externallyAborted) != 0;
         public CancellationToken Token => _cts.Token;
 
         public ActiveTunnel(TcpClient client, CancellationToken shutdownToken)
@@ -1998,6 +2128,12 @@ internal sealed class TailscaleSmartRelay : IDisposable
             {
                 try { upstream.Close(); } catch { }
             }
+        }
+
+        public void AbortExternal()
+        {
+            Interlocked.Exchange(ref _externallyAborted, 1);
+            Abort();
         }
 
         public void Abort()

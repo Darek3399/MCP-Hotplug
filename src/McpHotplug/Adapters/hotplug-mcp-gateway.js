@@ -8,7 +8,6 @@ const { URL } = require('node:url');
 const { HotplugRouterClient } = require('./hotplug-router-client');
 const { ToolCatalogManager } = require('./hotplug-catalog-manager');
 const { HotplugToolDispatcher } = require('./hotplug-tool-dispatcher');
-const toolPolicy = require('./mcp-tool-policy');
 const discovery = require('./hotplug-discovery');
 const protocol = require('./hotplug-protocol');
 const tasks = require('./hotplug-tasks');
@@ -55,7 +54,25 @@ function readRequestBody(request) {
   });
 }
 
+function sanitizeTraceText(text, maxLen = 360) {
+  return String(text || '')
+    .replace(/(Bearer\s+)[^\s,;]+/gi, '$1[REDACTED]')
+    .replace(/github_pat_[A-Za-z0-9_]+/gi, '[REDACTED]')
+    .replace(/\bgh[pousr]_[A-Za-z0-9_]+\b/gi, '[REDACTED]')
+    .replace(/((?:authorization|token|secret|api[_-]?key)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
+    .replace(/([?&](?:access_token|token|api[_-]?key|secret|authorization)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .slice(0, maxLen);
+}
+
 function sendJson(response, statusCode, payload, headers = {}) {
+  if (statusCode >= 400 || (payload && payload.error)) {
+    const errObj = payload && payload.error;
+    const msg = typeof errObj === 'string'
+      ? errObj
+      : (errObj && typeof errObj === 'object' ? (String(errObj.code ?? '') + ' ' + String(errObj.message || '')).trim() : ('HTTP ' + statusCode));
+    logGatewayFailure('http-' + statusCode, msg);
+  }
   const body = JSON.stringify(payload);
   response.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -78,19 +95,12 @@ function rpcError(id, code, message, data) {
 }
 
 function logGatewayFailure(method, error) {
-  const detail = String(error instanceof Error ? error.message : error)
-    .replace(/(Bearer\s+)[^\s,;]+/gi, '$1[REDACTED]')
-    .replace(/github_pat_[A-Za-z0-9_]+/gi, '[REDACTED]')
-    .replace(/\bgh[pousr]_[A-Za-z0-9_]+\b/gi, '[REDACTED]')
-    .replace(/((?:authorization|token|secret|api[_-]?key)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
-    .replace(/([?&](?:access_token|token|api[_-]?key|secret|authorization)=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/[\r\n\t]+/g, ' ')
-    .slice(0, 320);
+  const detail = sanitizeTraceText(error instanceof Error ? error.message : error, 320);
   process.stderr.write('[MCPHOTPLUG-GATEWAY-FAILURE] method=' + String(method) + ' ' + detail + '\n');
 }
 
 function textResult(value) {
-  const serialized = JSON.stringify(value);
+  const serialized = discovery.encodeToon(value);
   return {
     content: [{ type: 'text', text: serialized }],
     structuredContent: value
@@ -148,124 +158,7 @@ function sendUnsupportedModernVersion(response, id, requestedVersion) {
   ), { 'MCP-Protocol-Version': MODERN_PROTOCOL_VERSION });
 }
 
-const TOOLS = [
-  {
-    name: 'all_tools',
-    title: 'Get the live Hotplug tool catalog',
-    description: discovery.DESCRIPTION,
-    annotations: {
-      title: 'Get the live Hotplug tool catalog',
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false
-    },
-    inputSchema: discovery.INPUT_SCHEMA
-  },
-  {
-    name: 'call_tool',
-    title: 'Call a tool through MCP Hotplug',
-    description:
-      'Executes one tool using the current cached descriptor and routes directly to that tool’s upstream worker. ' +
-      'It does not refresh or probe the global catalog and does not wait for checks of other servers. ' +
-      'Arguments are validated against the selected server’s latest cached inputSchema. ' +
-      'When 2 or more tool calls are needed, prefer call_tools to execute them in a single batch.',
-    annotations: {
-      title: 'Call a tool through MCP Hotplug',
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: false,
-      openWorldHint: true
-    },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tool_id: {
-          type: 'string',
-          description: 'Exact tool_id from all_tools; @hotplug/task/get or /cancel for returned task_id; @hotplug/skills/list, @hotplug/skills/get, @hotplug/skills/read for workflow resources.'
-        },
-        catalog_revision: {
-          type: 'string',
-          description: 'Optional global catalog revision returned by all_tools; informational only.'
-        },
-        arguments: {
-          type: 'object',
-          description: 'Arguments matching the selected tool inputSchema.',
-          additionalProperties: true
-        }
-      },
-      required: ['tool_id', 'arguments'],
-      additionalProperties: false
-    }
-  },
-  {
-    name: 'call_tools',
-    title: 'Call multiple tools in one batch',
-    description:
-      'Executes multiple tools (up to 50) in a single MCP request and returns all results in input order. ' +
-      'Strongly preferred whenever 2 or more tool calls are needed (reads, searches, edits, Unreal queries, or mixed servers). ' +
-      'Runs sequentially by default to preserve order, or in parallel (mode="parallel") for independent queries. ' +
-      'Also supports tool_id="all_tools" inside the batch. Set execution="async" only when deferred results are appropriate; poll using the returned task handle.',
-    annotations: {
-      title: 'Call multiple tools in one batch',
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: false,
-      openWorldHint: true
-    },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        calls: {
-          type: 'array',
-          minItems: 1,
-          maxItems: 50,
-          description: 'Ordered list of tool calls to execute.',
-          items: {
-            type: 'object',
-            properties: {
-              id: {
-                type: 'string',
-                description: 'Optional caller-defined identifier echoed back in the corresponding result.'
-              },
-              tool_id: {
-                type: 'string',
-                description: 'Exact tool_id returned by all_tools (or "all_tools").'
-              },
-              arguments: {
-                type: 'object',
-                description: 'Arguments matching the selected tool inputSchema (defaults to {}).',
-                additionalProperties: true
-              },
-              catalog_revision: {
-                type: 'string',
-                description: 'Optional per-call catalog revision override.'
-              }
-            },
-            required: ['tool_id'],
-            additionalProperties: false
-          }
-        },
-        mode: {
-          type: 'string',
-          enum: ['sequential', 'parallel'],
-          description: 'Execution mode: "sequential" (default, preserves order) or "parallel" (concurrent independent calls).'
-        },
-        execution: tasks.MODE_SCHEMA,
-        stop_on_error: {
-          type: 'boolean',
-          description: 'When mode is "sequential", skip remaining calls after the first failure (default: false).'
-        },
-        catalog_revision: {
-          type: 'string',
-          description: 'Optional global catalog revision returned by all_tools.'
-        }
-      },
-      required: ['calls'],
-      additionalProperties: false
-    }
-  }
-];
+const { TOOLS, executeBatch, summarizeServers, buildPublicTools, buildInstructions } = require('./hotplug-public-tools');
 
 const options = parseArgs(process.argv);
 const routerClient = new HotplugRouterClient(options.router);
@@ -276,6 +169,37 @@ const skillRegistry = skills.createDefaultRegistry({onWarning:msg=>process.stder
 dispatcher.localToolHandler = (toolId,args) => taskService.fallback(toolId,args) || skills.fallback(skillRegistry,toolId,args);
 const appRegistry = apps.createDefaultRegistry();
 const sessions = new Map();
+
+async function fetchServerStatesSafe() {
+  try {
+    const res = await routerClient.getServerStates(1500);
+    return Array.isArray(res && res.servers) ? res.servers : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function traceGateway(msg) {
+  routerClient.sendTrace('[Gateway] ' + sanitizeTraceText(msg, 420));
+}
+
+function summarizeAllToolsArgs(args) {
+  const parts = [];
+  if (args.tool_id) parts.push('tool_id=' + String(args.tool_id));
+  if (args.path) parts.push('path=' + String(args.path));
+  if (Array.isArray(args.paths) && args.paths.length) parts.push('paths=[' + args.paths.slice(0, 4).join(',') + (args.paths.length > 4 ? ',...' : '') + ']');
+  if (args.search) parts.push('search=' + JSON.stringify(String(args.search)));
+  if (args.format) parts.push('format=' + String(args.format));
+  return parts.length ? parts.join(' ') : '{}';
+}
+
+function summarizeCallToolsArgs(args) {
+  const calls = Array.isArray(args.calls) ? args.calls : [];
+  const mode = args.mode || 'sequential';
+  const ids = calls.slice(0, 6).map(c => String(c && c.tool_id || '?'));
+  const tail = calls.length > 6 ? ', +' + (calls.length - 6) + ' more' : '';
+  return `mode=${mode} count=${calls.length} [${ids.join(', ')}${tail}]`;
+}
 
 function touchSession(sessionId) {
   if (!sessionId) return null;
@@ -292,40 +216,46 @@ function pruneSessions() {
   }
 }
 
-async function handleToolCall(params, modern = false) {
+async function handleToolCall(params, modern = false, sessionTag = '-') {
   const args = params && params.arguments && typeof params.arguments === 'object'
     ? params.arguments
     : {};
+  const started = Date.now();
 
   if (params.name === 'all_tools') {
+    const reqSummary = summarizeAllToolsArgs(args);
     const snapshot = await catalogManager.getSnapshot(args);
+    const elapsed = Date.now() - started;
+    if (snapshot && snapshot.status === 'stale') {
+      logGatewayFailure('all_tools-stale', snapshot.refresh_error || 'stale catalog returned');
+    }
+    const serverBrief = Array.isArray(snapshot && snapshot.servers)
+      ? ' servers=[' + snapshot.servers.filter(s => s.status !== 'disabled').map(s => s.id + ':' + s.status + '(' + s.tools_enabled + ')').join(',') + ']'
+      : '';
+    const toolsCount = Array.isArray(snapshot && snapshot.tools) ? ' tools=' + snapshot.tools.length : '';
+    traceGateway(`all_tools(${reqSummary}) sid=${sessionTag} -> status=${snapshot && snapshot.status || 'ok'}${serverBrief}${toolsCount} (${elapsed}ms)`);
     return textResult(snapshot);
   }
 
-  if (params.name === 'call_tool') {
-    const local = taskService.fallback(args.tool_id, args.arguments) || skills.fallback(skillRegistry,args.tool_id,args.arguments);
-    if (local) return local;
-    const result = await dispatcher.call({
-      toolId: String(args.tool_id || ''),
-      catalogRevision: String(args.catalog_revision || ''),
-      arguments: args.arguments
-    });
-    return result;
-  }
-
   if (params.name === 'call_tools') {
-    if (args.execution === 'async') return taskService.start(args, TOOLS[2].inputSchema, params, modern);
-    if (args.execution !== undefined && args.execution !== 'sync')
-      return {isError:true,content:[{type:'text',text:'Invalid execution mode.'}]};
-    const result = await dispatcher.callBatch({
-      calls: args.calls,
-      catalogRevision: String(args.catalog_revision || ''),
-      mode: args.mode,
-      stopOnError: args.stop_on_error
-    });
-    return result;
+    const reqSummary = summarizeCallToolsArgs(args);
+    traceGateway(`call_tools START ${reqSummary} sid=${sessionTag}`);
+    const batchResult = await executeBatch(dispatcher, taskService, args, params, modern);
+    const elapsed = Date.now() - started;
+    const sc = batchResult && batchResult.structuredContent;
+    if (sc && typeof sc.total === 'number') {
+      const failedItems = Array.isArray(sc.results)
+        ? sc.results.filter(r => !r.ok).map(r => r.tool_id + ':' + (r.result && r.result.code ? r.result.code : 'err')).slice(0, 3)
+        : [];
+      const failSuffix = failedItems.length ? ' fails=[' + failedItems.join(', ') + ']' : '';
+      traceGateway(`call_tools DONE sid=${sessionTag} ok=${sc.succeeded}/${sc.total} failed=${sc.failed} skipped=${sc.skipped}${failSuffix} (${elapsed}ms)`);
+    } else {
+      traceGateway(`call_tools DONE sid=${sessionTag} isError=${Boolean(batchResult && batchResult.isError)} (${elapsed}ms)`);
+    }
+    return batchResult;
   }
 
+  traceGateway(`tools/call UNKNOWN name=${String(params.name || '')} sid=${sessionTag}`);
   return {
     isError: true,
     content: [{ type: 'text', text: 'Unknown Hotplug tool: ' + String(params.name || '') }]
@@ -333,11 +263,14 @@ async function handleToolCall(params, modern = false) {
 }
 
 async function handleRpc(request, response, rpcMessage) {
+  const rpcStarted = Date.now();
   const sessionId = String(request.headers['mcp-session-id'] || '');
+  const sessionTag = sessionId ? sessionId.slice(0, 8) : 'none';
   const session = sessionId ? touchSession(sessionId) : null;
   const requestVersion = getModernProtocolVersion(request, rpcMessage);
 
   if (requestVersion.error) {
+    traceGateway(`RPC ${rpcMessage.method} sid=${sessionTag} -> 400 ${requestVersion.error}`);
     sendJson(response, 400, rpcError(rpcMessage.id, -32020, requestVersion.error));
     return;
   }
@@ -348,11 +281,13 @@ async function handleRpc(request, response, rpcMessage) {
 
   if (requestedVersion && requestedVersion !== MODERN_PROTOCOL_VERSION &&
       !LEGACY_PROTOCOL_VERSIONS.has(requestedVersion)) {
+    traceGateway(`RPC ${rpcMessage.method} sid=${sessionTag} -> 400 unsupported version=${requestedVersion}`);
     sendUnsupportedModernVersion(response, rpcMessage.id, requestedVersion);
     return;
   }
 
   if (isModern && requestedVersion !== MODERN_PROTOCOL_VERSION) {
+    traceGateway(`RPC ${rpcMessage.method} sid=${sessionTag} -> 400 modern mismatch version=${requestedVersion}`);
     sendUnsupportedModernVersion(response, rpcMessage.id, requestedVersion);
     return;
   }
@@ -360,6 +295,7 @@ async function handleRpc(request, response, rpcMessage) {
   if (isModern) {
     if (!requestVersion.headerVersion || !requestVersion.metaVersion ||
         !requestVersion.hasClientCapabilities) {
+      traceGateway(`RPC ${rpcMessage.method} sid=${sessionTag} -> 400 missing modern metadata`);
       sendJson(response, 400, rpcError(
         rpcMessage.id,
         -32020,
@@ -370,6 +306,7 @@ async function handleRpc(request, response, rpcMessage) {
 
     const methodHeader = String(request.headers['mcp-method'] || '').trim();
     if (!methodHeader || methodHeader !== rpcMessage.method) {
+      traceGateway(`RPC ${rpcMessage.method} sid=${sessionTag} -> 400 Mcp-Method mismatch (${methodHeader})`);
       sendJson(response, 400, rpcError(
         rpcMessage.id,
         -32020,
@@ -383,6 +320,7 @@ async function handleRpc(request, response, rpcMessage) {
       const namedMethodValue = String((rpcMessage.params && rpcMessage.params[namedParam]) || '');
       const nameHeader = protocol.decodeHeader(request.headers['mcp-name']);
       if (!namedMethodValue || !nameHeader || nameHeader !== namedMethodValue) {
+        traceGateway(`RPC ${rpcMessage.method} sid=${sessionTag} -> 400 Mcp-Name mismatch`);
         sendJson(response, 400, rpcError(
           rpcMessage.id,
           -32020,
@@ -404,6 +342,7 @@ async function handleRpc(request, response, rpcMessage) {
       protocolVersion: recoveredVersion
     };
     if (sessionId) sessions.set(sessionId, effectiveSession);
+    traceGateway(`Session auto-recovered sid=${sessionTag} proto=${recoveredVersion} method=${rpcMessage.method}`);
   }
 
   if (!isModern && effectiveSession && requestedVersion &&
@@ -413,6 +352,7 @@ async function handleRpc(request, response, rpcMessage) {
   }
 
   if (!isModern && rpcMessage.id === undefined && rpcMessage.method === 'notifications/initialized') {
+    traceGateway(`RPC notifications/initialized sid=${sessionTag} -> 202`);
     response.writeHead(202, { 'Cache-Control': 'no-store' });
     response.end();
     return;
@@ -440,18 +380,17 @@ async function handleRpc(request, response, rpcMessage) {
         return;
       }
 
+      const liveServers = await fetchServerStatesSafe();
       result = {
         resultType: 'complete',
         supportedVersions: [...LEGACY_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSION],
         capabilities: apps.capabilities(skills.capabilities(tasks.CAPABILITIES,skillRegistry),appRegistry),
         _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO },
-        instructions:
-          'This MCP endpoint exposes three stable tools: all_tools, call_tool, and call_tools. ' +
-          'Use all_tools to obtain the current internal tool catalog, call_tool to execute one tool, ' +
-          'or call_tools to execute multiple tools in a single batch (strongly preferred whenever 2 or more tool calls are needed).',
-        ttlMs: 3600000,
+        instructions: buildInstructions(liveServers),
+        ttlMs: 60000,
         cacheScope: 'private'
       };
+      traceGateway(`RPC server/discover proto=${metaVersion} -> 200 (${Date.now() - rpcStarted}ms)`);
       break;
     }
 
@@ -497,25 +436,33 @@ async function handleRpc(request, response, rpcMessage) {
         protocolVersion: selectedVersion
       });
 
+      const liveServers = await fetchServerStatesSafe();
+      const clientName = rpcMessage.params && rpcMessage.params.clientInfo && rpcMessage.params.clientInfo.name
+        ? String(rpcMessage.params.clientInfo.name)
+        : 'unknown';
+      traceGateway(`RPC initialize client=${clientName} proto=${selectedVersion} newSid=${responseSessionId.slice(0, 8)} (${Date.now() - rpcStarted}ms)`);
+
       result = {
         protocolVersion: selectedVersion,
         capabilities: apps.capabilities({ tools: {}, resources: {} },appRegistry),
         serverInfo: SERVER_INFO,
-        instructions:
-          'This MCP endpoint exposes three stable tools: all_tools, call_tool, and call_tools. ' +
-          'Use all_tools to discover the current internal catalog, call_tool for one tool, ' +
-          'or call_tools to execute multiple tools in a single batch (strongly preferred whenever 2 or more tool calls are needed).'
+        instructions: buildInstructions(liveServers)
       };
       break;
     }
 
-    case 'tools/list':
-      result = { tools: apps.decorateTools(TOOLS,appRegistry) };
+    case 'tools/list': {
+      const liveServers = await fetchServerStatesSafe();
+      const summary = summarizeServers(liveServers);
+      result = { tools: apps.decorateTools(buildPublicTools(liveServers), appRegistry) };
       if (isModern) {
-        result.ttlMs = 3600000;
+        result.ttlMs = 60000;
         result.cacheScope = 'private';
       }
+      const srvTag = summary ? ` enabled=${summary.enabledCount} disabled=${summary.disabledCount}` : '';
+      traceGateway(`RPC tools/list sid=${sessionTag} modern=${isModern} count=${result.tools.length}${srvTag} (${Date.now() - rpcStarted}ms)`);
       break;
+    }
 
     case 'skills/list':
     case 'skills/get':
@@ -528,6 +475,7 @@ async function handleRpc(request, response, rpcMessage) {
           throw Object.assign(new Error('Method not found: '+rpcMessage.method),{code:-32601});
         result = apps.handle(appRegistry,skillRegistry,rpcMessage.method,rpcMessage.params || {});
         if (!isModern) { delete result.ttlMs; delete result.cacheScope; }
+        traceGateway(`RPC ${rpcMessage.method} sid=${sessionTag} -> 200 (${Date.now() - rpcStarted}ms)`);
       } catch (error) {
         sendJson(response,isModern?(error.code===-32601?404:400):200,
           rpcError(rpcMessage.id,Number.isInteger(error.code)?error.code:-32603,error.message),
@@ -541,6 +489,7 @@ async function handleRpc(request, response, rpcMessage) {
     case 'tasks/cancel':
       try {
         result = taskService.native(rpcMessage.method, rpcMessage.params, isModern);
+        traceGateway(`RPC ${rpcMessage.method} sid=${sessionTag} -> 200 (${Date.now() - rpcStarted}ms)`);
       } catch (error) {
         sendJson(response, isModern ? (error.code === -32601 ? 404 : 400) : 200,
           rpcError(rpcMessage.id, Number.isInteger(error.code) ? error.code : -32603, error.message, error.data),
@@ -551,7 +500,7 @@ async function handleRpc(request, response, rpcMessage) {
 
     case 'tools/call':
       try {
-        result = await handleToolCall(rpcMessage.params || {}, isModern);
+        result = await handleToolCall(rpcMessage.params || {}, isModern, sessionTag);
       } catch (error) {
         logGatewayFailure('tools/call', error);
         result = {
@@ -584,7 +533,7 @@ async function handleRpc(request, response, rpcMessage) {
   }
 
   if (isModern && rpcMessage.method === 'server/discover') {
-    result.ttlMs = 3600000;
+    result.ttlMs = 60000;
     result.cacheScope = 'private';
   }
 
@@ -632,6 +581,7 @@ const server = http.createServer(async (request, response) => {
     }
 
     if (request.method === 'GET') {
+      traceGateway('HTTP GET /mcp -> 405 (SSE probe rejected, POST only)');
       response.writeHead(405, {
         'Allow': 'POST, DELETE',
         'Cache-Control': 'no-store'
@@ -648,6 +598,7 @@ const server = http.createServer(async (request, response) => {
       }
       const sessionId = String(request.headers['mcp-session-id'] || '');
       if (sessionId) sessions.delete(sessionId);
+      traceGateway('HTTP DELETE /mcp sid=' + (sessionId ? sessionId.slice(0, 8) : 'none'));
       response.writeHead(200, { 'Cache-Control': 'no-store' });
       response.end();
       return;

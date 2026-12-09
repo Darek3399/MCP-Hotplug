@@ -553,7 +553,7 @@ class McpServerStateCache extends EventEmitter {
     return true;
   }
 
-  buildCatalog() {
+  buildCatalog({ details = false } = {}) {
     const candidates = [...this.states.values()].filter(state => {
       if (state.temporary || !state.enabled || state.health === 'disabled') return false;
       if (state.isDiscovering || state.toolsLoadState === 'loading') return false;
@@ -625,6 +625,7 @@ class McpServerStateCache extends EventEmitter {
         state.disabledTools
       ])
       .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    const routesByServer = new Map(activeEntries.map(({state, tools}) => [state.serverId, tools]));
     const revision = fingerprint(revisionPayload);
     const canSelfManage = this.canSelfManageTools();
     return {
@@ -633,12 +634,13 @@ class McpServerStateCache extends EventEmitter {
       catalog_revision: revision,
       can_self_manage: canSelfManage,
       disabled_tools_note: toolPolicy.getDisabledToolsNote(canSelfManage),
-      servers: [...this.states.values()].filter(state=>!state.temporary).map(state=>this._publicState(state,true)),
+      servers: [...this.states.values()].filter(state => !state.temporary).map(state =>
+        this._publicState(state, true, details ? routesByServer.get(state.serverId) ?? [] : null)),
       tools
     };
   }
 
-  _publicState(state, forCatalog = false) {
+  _publicState(state, forCatalog = false, routes = null) {
     const effectiveTools = state.tools.length > 0 ? state.tools : state.persistedTools;
     const tree = toolPolicy.buildServerToolTree(effectiveTools, state.discoveredNested, state.disabledTools);
     const totalToolsCount = tree.totalLeafCount > 0 ? tree.totalLeafCount : effectiveTools.length;
@@ -665,7 +667,29 @@ class McpServerStateCache extends EventEmitter {
       ? 'loading'
       : (isLoadError ? 'loading_error' : state.health);
     const hideCounts = isLoadingTools || isLoadError;
-    const disabledHierarchy = state.enabled && !hideCounts ? toolPolicy.buildCompactDisabledHierarchy(tree) : [];
+    const showInventory = state.enabled && !hideCounts;
+    const knownInventory = !hideCounts && (!state.enabled || state.toolsLoadState === 'ready') &&
+      (effectiveTools.length > 0 || state.toolsLoadState === 'ready');
+    const disabledHierarchy = showInventory ? toolPolicy.buildCompactDisabledHierarchy(tree) : [];
+    let catalogBranch;
+    if (showInventory && routes) {
+      const meta = state.discoveredNested?.meta;
+      const dispatcher = meta?.dispatcher;
+      const routeNames = new Set(routes.map(tool => tool.name));
+      const grouped = state.discoveredNested?.pattern === 'toolsets' && dispatcher;
+      const includeNested = Boolean(grouped && routeNames.has(dispatcher.name));
+      const branch = toolPolicy.buildCatalogBranch(tree, state.disabledTools, includeNested);
+      catalogBranch = {
+        nested: branch.nested,
+        ...(grouped ? {
+          dispatcher,
+          internalTools: meta.metaTools,
+          disabledPaths: state.disabledTools,
+          inspector: routeNames.has(meta.leafInspector?.name) ? meta.leafInspector : null,
+          serverRevision: state.serverRevisionToken + ':' + state.catalogRevision
+        } : {})
+      };
+    }
 
     return {
       serverId: state.serverId,
@@ -696,7 +720,13 @@ class McpServerStateCache extends EventEmitter {
       enabledToolsCount: hideCounts ? 0 : enabledToolsCount,
       totalToolsCount: hideCounts ? 0 : totalToolsCount,
       disabledTools: disabledHierarchy,
-      ...(forCatalog && state.enabled && !hideCounts ? { catalogCategories: toolPolicy.buildCatalogCategoryProjection(tree) } : {}),
+      ...(forCatalog && showInventory ? {
+        catalogCategories: toolPolicy.buildCatalogCategoryProjection(tree),
+        catalogHierarchy: toolPolicy.buildCatalogHierarchy(tree)
+      } : {}),
+      ...(forCatalog && state.serverInfo?.description ? { description: String(state.serverInfo.description) } : {}),
+      ...(forCatalog && knownInventory ? { catalogToolTotal: toolPolicy.countCatalogTools(tree, effectiveTools) } : {}),
+      ...(catalogBranch ? { catalogBranch } : {}),
       toolsPreview: hideCounts ? [] : state.tools.slice(0, 6).map(tool => tool.name),
       updatedAt: state.updatedAt
     };

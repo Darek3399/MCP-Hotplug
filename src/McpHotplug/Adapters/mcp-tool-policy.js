@@ -266,6 +266,11 @@ function isNonMutatingCandidate(tool) {
 // ----------------------------------------------------------------------------
 // Universal schema-driven meta-MCP role detection (zero hardcoded tool names)
 // ----------------------------------------------------------------------------
+function supportsFullCatalog(tool) {
+  const format = getSchemaProps(tool).format;
+  return Array.isArray(format?.enum) && format.enum.includes('compact') && format.enum.includes('full');
+}
+
 function detectMetaPattern(tools) {
   const safeTools = Array.isArray(tools)
     ? tools.filter(t => isPlainObject(t) && typeof t.name === 'string' && t.name.trim())
@@ -337,15 +342,17 @@ function detectMetaPattern(tools) {
     if (!isNonMutatingCandidate(t)) continue;
     if (getSchemaRequired(t).length !== 0) continue;
     const propEntries = Object.entries(getSchemaProps(t));
-    if (propEntries.length > 3) continue;
-    if (propEntries.some(([, p]) => isOpenObjectSchema(p) || !isSimpleScalarSchema(p))) continue;
+    const fullCatalog = supportsFullCatalog(t);
+    if (!fullCatalog && propEntries.length > 3) continue;
+    if (propEntries.some(([, p]) => !isSimpleScalarSchema(p) && !(fullCatalog && isStringArraySchema(p)))) continue;
     listers.push({
       name: t.name,
+      fullCatalog,
       propCount: propEntries.length,
       readOnly: isReadOnlyTool(t)
     });
   }
-  listers.sort((a, b) => (a.propCount - b.propCount) || (b.readOnly - a.readOnly));
+  listers.sort((a, b) => (b.fullCatalog - a.fullCatalog) || (a.propCount - b.propCount) || (b.readOnly - a.readOnly));
 
   // Step C: Find 1-required-param inspector / search candidates (string or string[])
   const inspectors = [];
@@ -466,7 +473,7 @@ function buildLeafOrSchemaNode(tool, parentSegments, disabledSet, leafMetaType) 
         children: []
       }, null); // Raw action unions may contain disabled branches; index only action names.
     });
-    return finalizeCategoryNode({
+    return attachSearchSchema(finalizeCategoryNode({
       path: nodePath,
       name,
       displayName: name + ' (' + subActions.paramName + ')',
@@ -475,7 +482,7 @@ function buildLeafOrSchemaNode(tool, parentSegments, disabledSet, leafMetaType) 
       description: String(tool.description || ''),
       paramName: subActions.paramName,
       children
-    }, disabledSet);
+    }, disabledSet), tool.inputSchema);
   }
 
   return attachSearchSchema({
@@ -822,6 +829,98 @@ function buildCatalogCategoryProjection(tree) {
   return {enabledCategories,disabledCategories,disabledTools};
 }
 
+function catalogNodes(nodes) {
+  return nodes.flatMap(node => ['toolset_root', 'hotplug_root'].includes(node.metaType)
+    ? catalogNodes(node.children)
+    : [node]);
+}
+
+function catalogCategorySegments(node) {
+  const segments = node.metaType === 'toolset' ? node.name.split('.') : [node.name];
+  return segments.every(Boolean) ? segments : [node.name];
+}
+
+function buildCatalogHierarchy(tree) {
+  const hierarchy = new Map();
+  const mergeStatus = (left, right) => !left || left === right ? right : 'mixed';
+
+  function visit(nodes, parent) {
+    for (const node of catalogNodes(nodes)) {
+      if (node.kind !== 'category' || node.metaType === 'schema_root') continue;
+      let level = parent;
+      let branch;
+      for (const segment of catalogCategorySegments(node)) {
+        if (!level.has(segment)) level.set(segment, { children: new Map() });
+        branch = level.get(segment);
+        level = branch.children;
+      }
+      const status = node.indeterminate ? 'mixed' : node.enabled ? 'enabled' : 'disabled';
+      branch.status = mergeStatus(branch.status, status);
+      visit(node.children, level);
+    }
+  }
+
+  function project(level) {
+    return Object.fromEntries([...level].map(([name, branch]) => {
+      const children = project(branch.children);
+      const status = Object.values(children).reduce((state, child) =>
+        mergeStatus(state, child.status), branch.status);
+      return [name, { status, children }];
+    }));
+  }
+
+  visit(tree.nodes, hierarchy);
+  return project(hierarchy);
+}
+
+function buildCatalogBranch(tree, disabledList, includeNested) {
+  const disabledSet = createDisabledSet(disabledList);
+  const nested = [];
+
+  function visit(nodes, parent = [], toolset = '') {
+    const category = joinPath(parent);
+    for (const node of catalogNodes(nodes)) {
+      if (node.kind === 'category' && node.metaType !== 'schema_root') {
+        if (node.enabled || node.indeterminate) {
+          const segments = catalogCategorySegments(node);
+          const nativeToolset = node.metaType === 'toolset' ? node.name : toolset;
+          visit(node.children, [...parent, ...segments], nativeToolset);
+        }
+        continue;
+      }
+      if (!node.enabled && !node.indeterminate) continue;
+      const isNested = splitPath(node.path).some(part => part === TOOLSET_ROOT_SEGMENT || part === HOTPLUG_ROOT_SEGMENT);
+      if (includeNested && isNested) {
+        const tool = pruneSchemaForDisabledActions({
+          name: node.name,
+          description: node.description,
+          inputSchema: node.searchSchema
+        }, node.path, disabledSet);
+        if (tool) nested.push({ category, policyPath: node.path, ...tool, ...(toolset ? { native_toolset: toolset } : {}) });
+      }
+    }
+  }
+
+  visit(tree.nodes);
+  return { nested };
+}
+
+function countCatalogTools(tree, tools) {
+  const top = new Set(tools.filter(tool => typeof tool?.name === 'string' && tool.name.trim())
+    .map(tool => tool.name));
+  const nested = new Set();
+  function visit(nodes) {
+    for (const node of nodes) {
+      if (node.kind === 'tool' || node.metaType === 'schema_root') nested.add(node.path);
+      else visit(node.children);
+    }
+  }
+  for (const node of tree.nodes) {
+    if (node.metaType === 'toolset_root' || node.metaType === 'hotplug_root') visit(node.children);
+  }
+  return top.size + nested.size;
+}
+
 function pruneSchemaForDisabledActions(tool, toolPath, disabledSet) {
   const subActions = extractSchemaSubActions(tool);
   if (!subActions) return tool;
@@ -1058,13 +1157,13 @@ function checkToolCallAllowed(toolName, args, tools, discoveredNested, disabledL
   }
 
   if (tree.hasDiscoveredMeta && effectiveMeta && discoveredNested.pattern === 'hotplug') {
-    // The old full catalog has response filtering; new views and batch catalogs
-    // have different result shapes. Until they can be filtered safely, require
-    // the existing policy-aware discovery route for restricted nested Hotplugs.
+    // Compact rows and category trees do not carry the schemas needed for policy pruning.
+    const lister = safeTools.find(tool => tool.name === effectiveMeta.lister);
     if (disabledSet.size && toolName === effectiveMeta.lister &&
-        typeof safeArgs.view === 'string' && safeArgs.view !== 'full') {
+        (supportsFullCatalog(lister) ? safeArgs.format !== 'full' :
+          typeof safeArgs.view === 'string' && safeArgs.view !== 'full')) {
       return { allowed: false, code: 'NESTED_DISCOVERY_RESTRICTED',
-        message: 'This nested catalog has an outer tool policy. Use the legacy full catalog or inspect the outer Hotplug tree.' };
+        message: 'Use format="full" for a policy-filtered nested catalog, or inspect the outer Hotplug tree.' };
     }
     // Deferred operations cannot be safely rechecked against a changing OUTER
     // nested policy. Keep the normal synchronous route for restricted proxies.
@@ -1319,6 +1418,7 @@ function extractLeavesBottomUp(data) {
         return [{
           name: leafName,
           description: String(node.description || ''),
+          hasInputSchema: getToolInputSchema(node) !== null,
           inputSchema: getToolInputSchema(node) || {},
           toolId: typeof node.tool_id === 'string' ? node.tool_id : null,
           ancestors
@@ -1768,6 +1868,15 @@ function filterToolCallResponse(toolName, args, result, tools, discoveredNested,
 // ----------------------------------------------------------------------------
 // Universal empirical nested discovery (covers all 4 MCP archetypes)
 // ----------------------------------------------------------------------------
+// Only an exact inspector result can supply a command schema.
+function inspectedSchema(result, names) {
+  const extracted = extractJsonFromToolResult(result);
+  if (!extracted || result.isError) return null;
+  const leaves = extractLeavesBottomUp(extracted.data);
+  const matches = leaves.filter(leaf => names.includes(leaf.name) && leaf.hasInputSchema);
+  return matches.length === 1 ? matches[0].inputSchema : null;
+}
+
 function isTransientDiscoveryError(text) {
   return /timed out|etimedout|econnrefused|econnreset|ehostunreach|enetunreach|socket hang up|socket.*closed|broken pipe|upstream.*unavailable|temporarily unavailable|http\s+50[0234]\b|stalled|superseded|configuration changed|not initialized|session(?:\s+not\s+found|\s+expired|\s+invalid|\s+id)|aborterror|operation was aborted/i.test(String(text || ''));
 }
@@ -1825,7 +1934,7 @@ async function discoverNestedForServer(callToolFn, tools, depth = 0, maxDepth = 
   for (const listerCand of pattern.listerCandidates) {
     let listRes;
     try {
-      listRes = await callToolFn(listerCand.name, {});
+      listRes = await callToolFn(listerCand.name, listerCand.fullCatalog ? { format: 'full' } : {});
     } catch (err) {
       const msg = String(err instanceof Error ? err.message : err);
       if (isTransientDiscoveryError(msg)) transientListerError = err;
@@ -1844,7 +1953,9 @@ async function discoverNestedForServer(callToolFn, tools, depth = 0, maxDepth = 
 
     // Direct leaf catalog (e.g. nested Hotplug all_tools)
     const directLeaves = extractLeavesBottomUp(extractedList ? extractedList.data : null);
-    if (directLeaves.length > 0) {
+    // A group summary can also have a name and a description. Let its inspector
+    // expand it unless the list actually contains command descriptors.
+    if (directLeaves.length && (!pattern.inspectors.length || directLeaves.some(leaf => leaf.hasInputSchema || leaf.toolId))) {
       const byServer = new Map();
       if (isPlainObject(extractedList && extractedList.data) && Array.isArray(extractedList.data.servers)) {
         for (const srv of extractedList.data.servers) {
@@ -2543,6 +2654,9 @@ module.exports = {
   buildServerToolTree,
   buildCompactDisabledHierarchy,
   buildCatalogCategoryProjection,
+  buildCatalogHierarchy,
+  buildCatalogBranch,
+  countCatalogTools,
   collapseDisabledPaths,
   indexServerToolTree,
   inspectServerToolTree,
@@ -2550,5 +2664,6 @@ module.exports = {
   filterCatalogToolsForServer,
   checkToolCallAllowed,
   filterToolCallResponse,
-  discoverNestedForServer
+  discoverNestedForServer,
+  inspectedSchema
 };

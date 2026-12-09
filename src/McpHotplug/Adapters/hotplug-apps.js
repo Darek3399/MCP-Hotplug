@@ -49,6 +49,37 @@ function accept(result){
       }
     }
   }
+  function categories(tree,server,prefix='',depth=0){
+    if(depth>16||!tree||typeof tree!=='object')return;
+    for(const [name,node] of Object.entries(tree)){
+      if(list.length>=2000)break;
+      const path=prefix+name;
+      if(typeof node==='string')add({name:path,server_id:server,status:node});
+      else if(node&&typeof node==='object'){
+        add({name:path,server_id:server,status:'category'});
+        categories(node,server,path+' / ',depth+1);
+      }
+    }
+  }
+  function inventory(branch,server,prefix='',depth=0){
+    if(depth>16||!branch||typeof branch!=='object')return;
+    for(const name of Array.isArray(branch.tools)?branch.tools:[]){
+      if(list.length>=2000)break;
+      if(typeof name==='string')add({name:prefix+name,server_id:server,status:'enabled tool'});
+    }
+    for(const [name,child] of Object.entries(branch.categories||{})){
+      if(list.length>=2000)break;
+      const path=prefix+name;
+      add({name:path,server_id:server,status:'category'});
+      inventory(child,server,path+' / ',depth+1);
+    }
+  }
+  for(const [server,branch] of Object.entries(v.inventory||{}))inventory(branch,server);
+  for(const [server,tree] of Object.entries(v.hierarchy||{}))categories(tree,server);
+  for(const path of Array.isArray(v.disabled_tools)?v.disabled_tools:[])
+    if(typeof path==='string')add({name:path,status:'disabled tool'});
+  for(const tool of Array.isArray(v.nested_tools)?v.nested_tools:[])
+    if(tool&&typeof tool.name==='string')add({name:tool.name,category_id:tool.category,status:'nested tool'});
   if(Array.isArray(v.servers)){
     for(const server of v.servers){
       if(!server||typeof server!=='object')continue;
@@ -61,6 +92,11 @@ function accept(result){
         if(typeof name==='string')add({name,server_id:id,status:'disabled category'});
       disabledNames(server.disabled_tools,id);
     }
+  }
+  if(typeof v.tool_id==='string')add(v);
+  for(const branch of Array.isArray(v.branches)?v.branches:[]){
+    add({name:branch.path,status:branch.status});
+    categories(branch.categories,'',branch.path+' / ');
   }
   for(const item of Array.isArray(v.tools)?v.tools:Array.isArray(v.results)?v.results:[])add(item);
   data=list;render();

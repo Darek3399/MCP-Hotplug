@@ -297,6 +297,14 @@ internal sealed class TailscaleService : IDisposable
         if (string.IsNullOrWhiteSpace(discoveredUrl))
             return (false, "funnel_route_missing", live);
 
+        var fullPublicUrl = discoveredUrl!.TrimEnd('/') + LocalPath;
+        lock (_sync)
+        {
+            if (string.IsNullOrWhiteSpace(_publicUrl))
+                _publicUrl = fullPublicUrl;
+            _isVerifiedOnline = true;
+        }
+
         return (true, "ok", live);
     }
 
@@ -666,10 +674,13 @@ internal sealed class TailscaleService : IDisposable
             }
 
             lock (_sync) _initialSetupComplete = HasCompletedInitialSetup();
-            Publish(
-                I18n.Tr("Онлайн-подключение Tailscale настроено · ", "Tailscale online connection is configured · ") + live.Ipv4,
-                null,
-                false);
+            if (!IsPublished)
+            {
+                Publish(
+                    I18n.Tr("Онлайн-подключение Tailscale настроено · ", "Tailscale online connection is configured · ") + live.Ipv4,
+                    null,
+                    false);
+            }
             return (true, live.Ipv4);
         }
         finally

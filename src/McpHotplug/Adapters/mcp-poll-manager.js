@@ -68,6 +68,7 @@ class McpServerWorker extends EventEmitter {
     this.generation = 1;
     this.runSequence = 0;
     this.running = false;
+    this.activeToolCalls = 0;
     this.stopped = false;
     this.timer = null;
     this.currentPromise = null;
@@ -241,8 +242,10 @@ class McpServerWorker extends EventEmitter {
     if (generation !== this.generation)
       throw new Error('The MCP server configuration changed before the tool call started.');
 
-    // MCP request ids are independent. A long tools/call must not hold up this
-    // worker's scheduled verification; the worker still owns both operations.
+    // Defer scheduled background polls while a real tools/call is in flight so
+    // busy single-threaded upstreams (like Unreal Editor) are not starved or
+    // cancelled by an overlapping tools/list health probe.
+    this.activeToolCalls += 1;
     let result;
     try {
       result = await this.invokeTool(config, toolName, args, extraHeaders);
@@ -256,6 +259,8 @@ class McpServerWorker extends EventEmitter {
         }
       }
       throw error;
+    } finally {
+      this.activeToolCalls = Math.max(0, this.activeToolCalls - 1);
     }
     if (this.stopped || generation !== this.generation)
       throw new Error('The MCP server configuration changed while the tool call was running.');
@@ -312,6 +317,10 @@ class McpServerWorker extends EventEmitter {
 
   async _run(reason) {
     if (this.stopped) return;
+    if (reason === 'scheduled' && this.activeToolCalls > 0) {
+      this._schedule(this.intervalMs);
+      return;
+    }
     if (this.running) {
       if (reason === 'requested') this.pendingRun = true;
       return this.currentPromise;
